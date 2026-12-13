@@ -85,12 +85,19 @@ fn lookupAccount(
     const account = result orelse return error.AccountNotFound;
     const name = account.name orelse return error.AccountLookup;
     const home = account.dir orelse return error.AccountLookup;
-    const shell = account.shell orelse "";
     return .{
         .name = try allocator.dupeSentinel(u8, std.mem.span(name), 0),
         .home = try allocator.dupeSentinel(u8, std.mem.span(home), 0),
-        .shell = if (shell[0] == 0) "/bin/sh" else try allocator.dupeSentinel(u8, std.mem.span(shell), 0),
+        .shell = try accountShell(allocator, account.shell),
     };
+}
+
+/// passwd(5) assumes the Bourne shell when the record's shell field is empty,
+/// so an account without one starts `/bin/sh` rather than a guessed shell.
+fn accountShell(allocator: Allocator, shell: ?[*:0]const u8) Allocator.Error![:0]const u8 {
+    const value = std.mem.span(shell orelse return "/bin/sh");
+    if (value.len == 0) return "/bin/sh";
+    return allocator.dupeSentinel(u8, value, 0);
 }
 
 /// Start the account shell through `login(1)` so macOS prints its login
@@ -390,6 +397,35 @@ fn hasEnv(env: []const [:0]const u8, entry: []const u8) bool {
         if (std.mem.eql(u8, actual, entry)) return true;
     }
     return false;
+}
+
+test "login shell: an account record without a shell starts /bin/sh" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    try testing.expectEqualStrings("/bin/sh", try accountShell(allocator, null));
+    try testing.expectEqualStrings("/bin/sh", try accountShell(allocator, ""));
+    try testing.expectEqualStrings("/bin/zsh", try accountShell(allocator, "/bin/zsh"));
+
+    var account = test_account;
+    account.shell = try accountShell(allocator, null);
+    const launch = try prepare(allocator, account, test_options);
+    try testing.expectEqualStrings("/bin/sh", launch.argv[4]);
+    try testing.expect(hasEnv(launch.env, "SHELL=/bin/sh"));
+
+    const direct = try prepareDirect(allocator, account, test_options);
+    try testing.expectEqualStrings("/bin/sh", direct.path.?);
+    try testing.expectEqualStrings("-sh", direct.argv[0]);
+    try testing.expect(hasEnv(direct.env, "SHELL=/bin/sh"));
+}
+
+test "login shell: the account shell is copied out of the record" {
+    var record = "/bin/zsh".*;
+    const shell = try accountShell(testing.allocator, &record);
+    defer testing.allocator.free(shell);
+    record[5] = 'X';
+    try testing.expectEqualStrings("/bin/zsh", shell);
 }
 
 test "login shell: the fallback starts the shell directly" {
