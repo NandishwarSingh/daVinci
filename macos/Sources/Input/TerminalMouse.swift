@@ -203,9 +203,18 @@ public protocol TerminalMouseScrollSink: AnyObject {
     func scrollTerminal(byLines lines: Double)
 }
 
+/// Receives a middle click the program did not ask for. The host pastes the
+/// clipboard through its ordinary paste path, so chunking and bracketed paste
+/// stay where Edit > Paste already handles them.
+@MainActor
+public protocol TerminalMousePasteSink: AnyObject {
+    func pasteFromMiddleClick()
+}
+
 /// Routes AppKit pointer and wheel events without encoding anything. Program
 /// reporting always goes to the daemon as a raw event. Local selection wins
-/// when Shift is held or reporting is off. Wheel input scrolls scrollback in
+/// when Shift is held or reporting is off, and with reporting off a middle
+/// click pastes. Wheel input scrolls scrollback in
 /// the primary screen and becomes cursor keys in the alternate screen, where
 /// there is no history; momentum events follow the same path.
 @MainActor
@@ -214,6 +223,7 @@ public final class TerminalMouseController {
     public weak var keySink: (any TerminalInputSink)?
     public weak var selectionSink: (any TerminalMouseSelectionSink)?
     public weak var scrollSink: (any TerminalMouseScrollSink)?
+    public weak var pasteSink: (any TerminalMousePasteSink)?
 
     /// The mirror's copy of the daemon's authoritative tracking mode.
     public var tracking: TerminalMouseTracking = .none
@@ -253,6 +263,12 @@ public final class TerminalMouseController {
                     clickCount: max(1, clickCount),
                     modifiers: mods
                 )
+                return
+            }
+            // Once the program asks for buttons the middle click is its input,
+            // Shift included, so only reporting off turns it into a paste.
+            if button == .middle, tracking == .none {
+                pasteSink?.pasteFromMiddleClick()
                 return
             }
             guard tracking.reportsButtons else { return }

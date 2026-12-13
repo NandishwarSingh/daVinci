@@ -28,7 +28,9 @@ method output into the v0 `pane.send` shape.
   copy of the tracking mode only chooses between program reporting, local
   selection and scrollback. X10 reports presses, normal adds releases,
   button-event adds drags and any-event adds bare motion. Shift bypasses
-  reporting for selection.
+  reporting for selection. With reporting off, a middle click goes to
+  `pasteSink` instead; once the program reports buttons, the middle button
+  is its input.
 - `TerminalMouseGeometry` converts the view's y-up points to the engine's
   top-left pixel surface and clamps to the visible cell grid. Fractional
   trackpad and momentum deltas are kept across calls, so a slow fling never
@@ -39,7 +41,8 @@ method output into the v0 `pane.send` shape.
 other buttons, `mouseMoved` and `scrollWheel` to the mouse controller. Set
 `mouseGeometryProvider` from the drawing view's measured metrics and connect
 `mouseSink`, `selectionSink` and `scrollSink` to the client and interaction
-layers.
+layers. The view is its own `pasteSink`: it sends Edit > Paste up the
+responder chain, so the host pastes through the same path as the menu item.
 
 ## Integration
 
@@ -62,8 +65,8 @@ and release, dead-key-style composition, marked text and candidate geometry,
 the interpret path through `NSTextInputContext`, commits for Japanese,
 Chinese, Korean, Vietnamese and emoji, and the mouse-mode matrix. The matrix
 covers reporting off, X10, normal, button-event and any-event, Shift bypass,
-momentum fractions, alternate-screen cursor keys and the `TerminalInputView`
-forwarding path. The daemon's encoder test separately covers X10, UTF-8, SGR,
+middle-click paste, momentum fractions, alternate-screen cursor keys and the
+`TerminalInputView` forwarding path. The daemon's encoder test separately covers X10, UTF-8, SGR,
 URXVT and SGR-pixels output. The system input menu cannot be driven from CI,
 so the manual matrix is:
 

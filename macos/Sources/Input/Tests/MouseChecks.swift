@@ -18,6 +18,7 @@ enum MouseChecks {
         wheelChecks(check)
         alternateScreenChecks(check)
         momentumChecks(check)
+        pasteChecks(check)
         hostChecks(check)
     }
 
@@ -307,6 +308,39 @@ enum MouseChecks {
         )
     }
 
+    private static func pasteChecks(_ check: (String, Bool) -> Void) {
+        let local = Fixture(.none)
+        local.controller.handlePointer(action: .press, button: .middle, mods: [], location: location(3, 3))
+        local.controller.handlePointer(action: .motion, button: .middle, mods: [], location: location(4, 4))
+        local.controller.handlePointer(action: .release, button: .middle, mods: [], location: location(4, 4))
+        check(
+            "mouse paste: reporting off pastes once per middle click",
+            local.paste.count == 1
+                && local.mouse.events.isEmpty
+                && local.selection.began.isEmpty
+        )
+        local.controller.handlePointer(action: .press, button: .right, mods: [], location: location(3, 3))
+        local.controller.handlePointer(action: .press, button: .left, mods: [], location: location(3, 3))
+        local.controller.handlePointer(action: .release, button: .left, mods: [], location: location(3, 3))
+        check(
+            "mouse paste: only the middle button pastes",
+            local.paste.count == 1 && local.selection.began.count == 1
+        )
+
+        for tracking in [TerminalMouseTracking.x10, .normal, .button, .any] {
+            let reported = Fixture(tracking)
+            reported.controller.handlePointer(action: .press, button: .middle, mods: [], location: location(1, 1))
+            reported.controller.handlePointer(action: .release, button: .middle, mods: [], location: location(1, 1))
+            reported.controller.handlePointer(action: .press, button: .middle, mods: [.shift], location: location(1, 1))
+            check(
+                "mouse paste: \(tracking.rawValue) reporting sends the middle button to the program",
+                reported.paste.count == 0
+                    && reported.mouse.events.first == TerminalMouseEvent(action: .press, button: .middle, x: 1.5, y: 3)
+                    && reported.mouse.events.filter { $0.action == .press }.count == 2
+            )
+        }
+    }
+
     private static func hostChecks(_ check: (String, Bool) -> Void) {
         let fixture = Fixture(.none)
         let view = TerminalInputView(frame: bounds)
@@ -350,6 +384,44 @@ enum MouseChecks {
                 TerminalMouseEvent(action: .motion, button: .none, x: 5.5, y: 7)
             ]
         )
+
+        let pasting = PasteRecordingView(frame: bounds)
+        pasting.mouseGeometryProvider = { geometry }
+        pasting.mouseTracking = .none
+        pasting.otherMouseDown(with: middleEvent(.otherMouseDown))
+        pasting.otherMouseUp(with: middleEvent(.otherMouseUp))
+        check(
+            "mouse host: a middle click sends Edit > Paste up the responder chain",
+            pasting.pastes == 1
+        )
+
+        let program = Fixture(.normal)
+        let programView = PasteRecordingView(frame: bounds)
+        programView.mouseGeometryProvider = { geometry }
+        programView.mouseSink = program.mouse
+        programView.mouseTracking = .normal
+        programView.otherMouseDown(with: middleEvent(.otherMouseDown))
+        programView.otherMouseUp(with: middleEvent(.otherMouseUp))
+        check(
+            "mouse host: with reporting on the middle click reaches only the program",
+            programView.pastes == 0
+                && program.mouse.events.map(\.action) == [.press, .release]
+                && program.mouse.events.allSatisfy { $0.button == .middle }
+        )
+    }
+
+    /// AppKit's mouse-event factory cannot set a button number, so build the
+    /// middle button through Core Graphics, as real hardware reports it.
+    private static func middleEvent(_ type: CGEventType) -> NSEvent {
+        guard let source = CGEvent(
+            mouseEventSource: nil,
+            mouseType: type,
+            mouseCursorPosition: .zero,
+            mouseButton: .center
+        ), let event = NSEvent(cgEvent: source) else {
+            fatalError("could not build a synthetic middle-button event")
+        }
+        return event
     }
 
     private static func mouseEvent(
@@ -426,12 +498,32 @@ private final class RecordingKeySink: TerminalInputSink {
 }
 
 @MainActor
+private final class RecordingPasteSink: TerminalMousePasteSink {
+    var count = 0
+
+    func pasteFromMiddleClick() {
+        count += 1
+    }
+}
+
+/// Stands in for the app's pane, which handles Edit > Paste itself.
+@MainActor
+private final class PasteRecordingView: TerminalInputView {
+    var pastes = 0
+
+    @objc func paste(_ sender: Any?) {
+        pastes += 1
+    }
+}
+
+@MainActor
 private struct Fixture {
     let controller = TerminalMouseController()
     let mouse = RecordingMouseSink()
     let selection = RecordingSelectionSink()
     let scroll = RecordingScrollSink()
     let keys = RecordingKeySink()
+    let paste = RecordingPasteSink()
 
     init(_ tracking: TerminalMouseTracking) {
         controller.tracking = tracking
@@ -439,5 +531,6 @@ private struct Fixture {
         controller.selectionSink = selection
         controller.scrollSink = scroll
         controller.keySink = keys
+        controller.pasteSink = paste
     }
 }

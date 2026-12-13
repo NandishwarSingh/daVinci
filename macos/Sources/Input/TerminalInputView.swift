@@ -4,7 +4,7 @@ import AppKit
 /// mouse controllers. It can host a drawing view, such as P7.1's
 /// `TerminalView`, or a view that already draws can embed the controllers
 /// instead.
-open class TerminalInputView: NSView {
+open class TerminalInputView: NSView, TerminalMousePasteSink {
     public let input: TerminalInputController
     public let mouse = TerminalMouseController()
 
@@ -36,6 +36,7 @@ open class TerminalInputView: NSView {
         super.init(frame: frame)
         input.attach(to: self)
         mouse.keySink = input
+        mouse.pasteSink = self
         // Swift does not fire a property observer for an assignment inside the
         // declaring initializer, so install the content view explicitly.
         self.contentView = contentView
@@ -244,6 +245,11 @@ open class TerminalInputView: NSView {
         set { mouse.scrollSink = newValue }
     }
 
+    public var pasteSink: (any TerminalMousePasteSink)? {
+        get { mouse.pasteSink }
+        set { mouse.pasteSink = newValue }
+    }
+
     public var mouseTracking: TerminalMouseTracking {
         get { mouse.tracking }
         set { mouse.tracking = newValue }
@@ -286,6 +292,12 @@ open class TerminalInputView: NSView {
         let number = event.buttonNumber
         guard number >= 0, number < Int(TerminalMouseButton.eleven.rawValue) else { return nil }
         return TerminalMouseButton(rawValue: UInt8(number + 1))
+    }
+
+    /// Sends Edit > Paste up the responder chain from this view, so a pane
+    /// pastes through the same chunked path as the menu item.
+    public func pasteFromMiddleClick() {
+        _ = tryToPerform(#selector(NSText.paste(_:)), with: self)
     }
 
     private static func modifiers(for event: NSEvent) -> TerminalModifiers {
