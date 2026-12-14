@@ -1,5 +1,5 @@
 import AppKit
-import DaVinciKit
+@testable import DaVinciKit
 import Foundation
 import Input
 import TerminalView
@@ -18,6 +18,7 @@ enum TerminalUXChecks {
         findHighlightChecks(check)
         menuChecks(check)
         locatorChecks(check)
+        socketProbeChecks(check)
         if ProcessInfo.processInfo.environment["DAVINCI_LIVE_TEST"] == "1" {
             liveInteractionChecks(check)
         }
@@ -242,6 +243,69 @@ enum TerminalUXChecks {
             TerminalDaemonLocator.selectedSocketPath(environment: [:])
                 == TerminalDaemonLocator.defaultSocketPath
         )
+    }
+
+    /// A socket file left by a daemon that exited must not count as a running
+    /// daemon (#389). Only a connection that a listener accepts does.
+    private static func socketProbeChecks(_ check: (String, Bool) -> Void) {
+        typealias Locator = TerminalDaemonLocator
+        check("locator: a missing socket starts a daemon", Locator.shouldStartDaemon(after: .missing))
+        check("locator: a stale socket starts a daemon", Locator.shouldStartDaemon(after: .stale))
+        check("locator: a listening daemon is used as is", !Locator.shouldStartDaemon(after: .listening))
+        check(
+            "locator: an unreachable socket is left to the client's connect",
+            !Locator.shouldStartDaemon(after: .unreachable)
+        )
+
+        let path = NSTemporaryDirectory() + "davinci-probe-\(getpid()).sock"
+        unlink(path)
+        defer { unlink(path) }
+        check("locator: no file probes as missing", Locator.probe(path) == .missing)
+
+        guard let listener = bindSocket(at: path) else {
+            check("locator: the probe socket binds", false)
+            return
+        }
+        check("locator: a bound socket nobody listens on probes as stale", Locator.probe(path) == .stale)
+        check("locator: the probe socket listens", listen(listener, 1) == 0)
+        check("locator: a listening socket probes as listening", Locator.probe(path) == .listening)
+        close(listener)
+        check(
+            "locator: the file a closed listener leaves probes as stale",
+            FileManager.default.fileExists(atPath: path) && Locator.probe(path) == .stale
+        )
+
+        unlink(path)
+        FileManager.default.createFile(atPath: path, contents: Data())
+        check("locator: a regular file probes as unreachable", Locator.probe(path) == .unreachable)
+        check("locator: an empty path probes as unreachable", Locator.probe("") == .unreachable)
+        check(
+            "locator: a path too long for a socket probes as unreachable",
+            Locator.probe("/" + String(repeating: "a", count: 104)) == .unreachable
+        )
+    }
+
+    private static func bindSocket(at path: String) -> Int32? {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(path.utf8)
+        guard bytes.count < MemoryLayout.size(ofValue: address.sun_path) else {
+            close(fd)
+            return nil
+        }
+        withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: bytes) }
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard bound == 0 else {
+            close(fd)
+            return nil
+        }
+        return fd
     }
 
     /// Opt-in probe: drive a real pane against the account daemon, select a
