@@ -156,7 +156,7 @@ An agent in a pane can start other agents beside it and talk to them, the way a 
   - Agent commands come from config (`agents.<name>.command`, defaults `claude {task}`, `codex {task}` and `opencode --prompt {task}`), and any command works with `--cmd`.
 - **Message.**
   - `davinci agent send <pane> "<text>" --wait` types the message, prefixed `[from <name> <pane>]` so the receiver knows who wrote, and presses Enter.
-  - With `--wait` it returns the new output once the pane is quiet.
+  - With `--wait` it returns the new output once the pane is quiet. If the pane is not quiet by `--timeout`, it returns the output so far, marked `timed_out`, and the CLI exits `4`.
   - The receiver answers the same way. Messages are typed input, so they work with every harness and are visible to the person.
 - **List.** `davinci agent list` shows the panes whose programs match a configured agent.
 - **Worktrees.**

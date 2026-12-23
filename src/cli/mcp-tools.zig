@@ -1211,10 +1211,11 @@ fn toolAgentMessage(state: *Call) ![]u8 {
         );
     };
     defer sent.deinit(state.env.allocator);
-    const Out = struct { sent: bool, reply: ?[]const u8 = null };
+    const Out = struct { sent: bool, reply: ?[]const u8 = null, timed_out: bool };
     return std.json.Stringify.valueAlloc(state.env.allocator, Out{
         .sent = sent.sent,
         .reply = sent.reply,
+        .timed_out = sent.timed_out,
     }, .{ .emit_null_optional_fields = false });
 }
 
@@ -2204,4 +2205,32 @@ test "mcp denied person_only has a clear message" {
     try testing.expect(result.is_error);
     try testing.expect(std.mem.indexOf(u8, result.json, "\"code\":\"denied\"") != null);
     try testing.expect(std.mem.indexOf(u8, result.json, "person_only: only the person") != null);
+}
+
+test "davinci_agent_message marks a reply cut short by its timeout" {
+    const FakeDaemon = @import("test-server.zig");
+    const pane = "22222222222222222222222222222222";
+    const windows = "{\"revision\":1,\"windows\":[{\"window_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"title\":\"work\",\"tabs\":[{\"tab_id\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"panes\":[{\"pane_id\":\"" ++ pane ++ "\",\"kind\":\"terminal\"}]}]}]}";
+    const steps = [_]FakeDaemon.Step{
+        .{ .method = .@"window.list", .reply = .{ .result = windows } },
+        .{ .method = .@"pane.read", .reply = .{ .result = "{\"text\":\"\",\"truncated\":false}" } },
+        .{ .method = .@"pane.read", .reply = .{ .result = "{\"text\":\"$\",\"truncated\":false}" } },
+        .{ .method = .@"pane.send", .reply = .{ .result = "{}" } },
+        .{ .method = .@"pane.send", .reply = .{ .result = "{}" } },
+        .{ .method = .@"pane.read", .reply = .{ .result = "{\"text\":\"$\\nstep 1\",\"truncated\":false}" } },
+        .{ .method = .@"pane.read", .reply = .{ .result = "{\"text\":\"\",\"truncated\":false}" } },
+    };
+    var script: FakeDaemon.Script = .{ .steps = &steps };
+    defer script.deinit(testing.allocator);
+    var fake = FakeDaemon.Fake.init(testing.allocator, &script);
+    defer fake.deinit();
+
+    const result = call(.{
+        .allocator = testing.allocator,
+        .io = testing.io,
+        .connector = fake.connector(),
+    }, "davinci_agent_message", "{\"pane\":\"" ++ pane ++ "\",\"text\":\"go\",\"wait\":true,\"timeout_ms\":0}");
+    defer testing.allocator.free(result.json);
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings("{\"sent\":true,\"reply\":\"step 1\",\"timed_out\":true}", result.json);
 }

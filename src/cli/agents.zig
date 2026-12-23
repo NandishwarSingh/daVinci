@@ -139,6 +139,9 @@ pub const MessageOptions = struct {
 pub const MessageResult = struct {
     sent: bool,
     reply: ?[]u8 = null,
+    /// The wait ended on its timeout before the pane went quiet, so `reply`
+    /// may be cut short.
+    timed_out: bool = false,
 
     pub fn deinit(self: *MessageResult, allocator: std.mem.Allocator) void {
         if (self.reply) |reply| allocator.free(reply);
@@ -848,6 +851,7 @@ pub fn messageWith(allocator: std.mem.Allocator, client: *connection.Client, opt
 
     const start = nowMs();
     var last_change = start;
+    var timed_out = false;
     var last_screen: ?[]u8 = null;
     defer if (last_screen) |bytes| allocator.free(bytes);
     while (true) {
@@ -862,7 +866,10 @@ pub fn messageWith(allocator: std.mem.Allocator, client: *connection.Client, opt
         }
         const now = nowMs();
         if (now - last_change >= options.quiet_ms) break;
-        if (now - start >= options.timeout_ms) break;
+        if (now - start >= options.timeout_ms) {
+            timed_out = true;
+            break;
+        }
         sleepMs(200);
     }
 
@@ -877,6 +884,7 @@ pub fn messageWith(allocator: std.mem.Allocator, client: *connection.Client, opt
             history_after,
             last_screen orelse "",
         ),
+        .timed_out = timed_out,
     };
 }
 
@@ -1258,11 +1266,15 @@ fn runSend(allocator: std.mem.Allocator, argv: []const []const u8, options: Opti
     defer result.deinit(allocator);
 
     if (json) {
-        const Out = struct { sent: bool, reply: ?[]const u8 = null };
-        writeJson(options.out, Out{ .sent = result.sent, .reply = result.reply }) catch return exit_error;
+        const Out = struct { sent: bool, reply: ?[]const u8 = null, timed_out: bool };
+        writeJson(options.out, Out{ .sent = result.sent, .reply = result.reply, .timed_out = result.timed_out }) catch return exit_error;
     } else if (result.reply) |reply| {
         options.out.writeAll(reply) catch {};
         if (reply.len == 0 or reply[reply.len - 1] != '\n') options.out.writeAll("\n") catch {};
+    }
+    if (result.timed_out) {
+        options.err.print("davinci: timeout: the pane did not go quiet within {d} ms; the reply may be incomplete\n", .{timeout}) catch {};
+        return exit_timeout;
     }
     return exit_ok;
 }
@@ -1429,6 +1441,48 @@ test "message --wait returns history-only reply unchanged" {
     const reply = sent.reply orelse return error.TestExpectedReply;
     try testing.expectEqualStrings("[from agent ] ping\npong", reply);
     try testing.expectEqual(@as(usize, steps.len), script.index);
+}
+
+test "agent send --wait exits 4 and marks the reply when the pane never goes quiet" {
+    const FakeDaemon = @import("test-server.zig");
+    const pane = "22222222222222222222222222222222";
+    const windows = "{\"revision\":1,\"windows\":[{\"window_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"title\":\"work\",\"tabs\":[{\"tab_id\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"panes\":[{\"pane_id\":\"" ++ pane ++ "\",\"kind\":\"terminal\"}]}]}]}";
+    const steps = [_]FakeDaemon.Step{
+        .{ .method = .@"window.list", .reply = .{ .result = windows } },
+        .{ .method = .@"pane.read", .reply = .{ .result = "{\"text\":\"\",\"truncated\":false}" } },
+        .{ .method = .@"pane.read", .reply = .{ .result = "{\"text\":\"$\",\"truncated\":false}" } },
+        .{ .method = .@"pane.send", .reply = .{ .result = "{}" } },
+        .{ .method = .@"pane.send", .reply = .{ .result = "{}" } },
+        .{ .method = .@"pane.read", .reply = .{ .result = "{\"text\":\"$\\nstep 1\",\"truncated\":false}" } },
+        .{ .method = .@"pane.read", .reply = .{ .result = "{\"text\":\"\",\"truncated\":false}" } },
+    };
+    const cases = [_]struct { json: bool, out: []const u8 }{
+        .{ .json = false, .out = "step 1\n" },
+        .{ .json = true, .out = "{\"sent\":true,\"reply\":\"step 1\",\"timed_out\":true}\n" },
+    };
+    for (cases) |case| {
+        var script: FakeDaemon.Script = .{ .steps = &steps };
+        defer script.deinit(testing.allocator);
+        var fake = FakeDaemon.Fake.init(testing.allocator, &script);
+        defer fake.deinit();
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        var err: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer err.deinit();
+
+        // A zero timeout ends the wait after the first look at the screen.
+        const argv = [_][]const u8{ "send", pane, "go", "--wait", "--timeout", "0" };
+        const code = run(testing.allocator, &argv, .{
+            .io = testing.io,
+            .out = &out.writer,
+            .err = &err.writer,
+            .connector = fake.connector(),
+            .json = case.json,
+        });
+        try testing.expectEqual(exit_timeout, code);
+        try testing.expectEqualStrings(case.out, out.written());
+        try testing.expect(std.mem.indexOf(u8, err.written(), "may be incomplete") != null);
+    }
 }
 
 test "diffReply handles visible screen, scrollback spillover and unchanged panes" {

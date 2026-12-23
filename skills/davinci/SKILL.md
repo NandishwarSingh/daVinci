@@ -128,7 +128,8 @@ Messages are typed input, prefixed with the sender:
 ```
 
 Send with `davinci agent send <pane> "<text>" --wait`, or
-`davinci_agent_message` from MCP. Reply the same way.
+`davinci_agent_message` from MCP. Reply the same way. A reply marked
+`timed_out` (exit 4) may be cut short: read the pane before relying on it.
 
 ### Clean up worktrees
 
