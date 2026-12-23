@@ -196,7 +196,6 @@ pub fn worktreeAdd(allocator: std.mem.Allocator, options: WorktreeOptions) !Work
     }
     if (!result.success) {
         failFrom(result, allocator, "git worktree add failed");
-        allocator.free(path);
         return error.GitFailed;
     }
     return .{
@@ -628,7 +627,7 @@ test "worktree add, list and dirty remove refusal in a temp repo" {
     try testing.expect(try gitOk(testing.allocator, testing.io, &.{ "-C", repo, "show-ref", "--verify", "--quiet", "refs/heads/feat/demo" }));
 }
 
-test "worktree add refuses an existing branch or path" {
+test "worktree add refuses an existing branch or path and passes on git's error" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const base = try tmpDirPath(testing.allocator, &tmp);
@@ -649,4 +648,7 @@ test "worktree add refuses an existing branch or path" {
     const other = try std.fs.path.join(testing.allocator, &.{ base, "wt2" });
     defer testing.allocator.free(other);
     try testing.expectError(error.BranchExists, worktreeAdd(testing.allocator, .{ .branch = "b1", .path = other, .repo = repo }));
+
+    try testing.expectError(error.GitFailed, worktreeAdd(testing.allocator, .{ .branch = "b3", .base = "no-such-rev", .path = other, .repo = repo }));
+    try testing.expect(std.mem.indexOf(u8, agents.lastErrorMessage(), "no-such-rev") != null);
 }
