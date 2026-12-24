@@ -7,10 +7,10 @@ pub const text =
     \\
     \\Usage: davinci [--json] [--on <host>] <command> [options]
     \\Commands:
-    \\  new                 Create a window, tab and terminal pane
+    \\  new                 Create a window, tab and terminal pane (--count, --direction, --command)
     \\  ls                  List windows, tabs and panes
     \\  attach <pane>       Attach to a pane (detach: Ctrl-\\ then d)
-    \\  split <pane> [dir]  Split a pane (right, down, left, up)
+    \\  split <pane> [dir]  Split a pane (right, down, left, up; --count, --cwd, --command)
     \\  close <id>          Close a pane (--tab, --window)
     \\  undo [id]           Restore the most recent close
     \\  open <url>          Open a browser pane
@@ -22,7 +22,7 @@ pub const text =
     \\  stop                Stop the daemon and all sessions
     \\  doctor              Check the app's privacy identity and descriptions
     \\  version             Show the release version and build
-    \\  agents              state, actions, config, mcp, agent, worktree, setup (davinci help agents)
+    \\  agents              tab, window, state, actions, config, mcp, agent, worktree, setup (davinci help agents)
     \\  help                Show this help
     \\DAVINCI_SOCKET (when non-empty) selects the daemon socket, including auto-start.
     \\IDs accept a short hexadecimal prefix. Options:
@@ -49,6 +49,12 @@ pub const agents_text =
     \\  action <id> [--pane p] [k=v ...]        run one action
     \\  config schema|get [key]|set <key> <value>|undo [--json]
     \\                                          settings as data
+    \\  tab list|new|close <id>|select <id>|rename <id> <name>|move <id> <index>
+    \\        [--pane p] [--window w] [--index n] [--title t] [--cwd dir]
+    \\        [--command c] [--count n] [--direction d]
+    \\                                          tabs, also spelled session
+    \\  window list|new|close <id>|select <id>|rename <id> <name>
+    \\                                          the app's windows
     \\  mcp [--json]                            an MCP server over stdio
     \\  agent spawn <name|--cmd c> [--task t] [--split right|down|left|up]
     \\        [--of pane] [--tab|--window] [--cwd dir] [--title t]
@@ -79,8 +85,8 @@ pub fn writeAgents(writer: *std.Io.Writer) !void {
 
 test "agents help lists the new commands" {
     for ([_][]const u8{
-        "state",    "actions", "action",  "config", "mcp", "agent",
-        "worktree", "setup",   "machine",
+        "state",    "actions", "action",  "config", "mcp",     "agent",
+        "worktree", "setup",   "machine", "tab",    "session", "window",
     }) |name| {
         try std.testing.expect(std.mem.indexOf(u8, agents_text, name) != null);
     }
