@@ -757,7 +757,7 @@ fn patchJSONObject(
             try out.appendSlice(allocator, entry_key);
             try out.appendSlice(allocator, "\": ");
             try out.appendSlice(allocator, entry_json);
-            try out.appendSlice(allocator, "}}");
+            try out.append(allocator, '}');
             try out.appendSlice(allocator, text[close..]);
             return out.toOwnedSlice(allocator);
         }
@@ -781,7 +781,7 @@ fn patchJSONObject(
             try out.appendSlice(allocator, entry_key);
             try out.appendSlice(allocator, "\": ");
             try out.appendSlice(allocator, entry_json);
-            try out.appendSlice(allocator, "}}");
+            try out.append(allocator, '}');
             try out.appendSlice(allocator, text[close..]);
             return out.toOwnedSlice(allocator);
         }
@@ -1056,6 +1056,37 @@ test "setup keeps foreign entries byte for byte in claude and opencode configs" 
     defer testing.allocator.free(opencode_after);
     try testing.expect(std.mem.startsWith(u8, opencode_after, "{\"mcp\":{\"other\":{\"type\":\"local\",\"command\":[\"x\"]}, \"davinci\": "));
     try testing.expect(std.mem.endsWith(u8, opencode_after, "},\"keybindings\":{\"a\":\"b\"}}"));
+}
+
+test "setup adds the container to a JSON config that has none" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = try TestEnv.init(testing.allocator, &tmp);
+    defer env.deinit(testing.allocator);
+    try writeTestSkill(&env);
+    const apply = env.options("/opt/davinci");
+    const claude = "\"mcpServers\": {\"davinci\": {\"type\":\"stdio\",\"command\":\"/opt/davinci\",\"args\":[\"mcp\"]}}";
+    const opencode = "\"mcp\": {\"davinci\": {\"type\":\"local\",\"command\":[\"/opt/davinci\",\"mcp\"],\"enabled\":true}}";
+    const cases = [_]struct { harness: []const u8, file: []const u8, before: []const u8, after: []const u8 }{
+        .{ .harness = "claude", .file = ".claude.json", .before = "{}", .after = "{" ++ claude ++ "}" },
+        .{ .harness = "claude", .file = ".claude.json", .before = "{\"a\":{\"b\":[{}]}}\n", .after = "{\"a\":{\"b\":[{}]}, " ++ claude ++ "}\n" },
+        .{ .harness = "opencode", .file = ".config/opencode/opencode.json", .before = "{ }", .after = "{ " ++ opencode ++ "}" },
+        .{ .harness = "opencode", .file = ".config/opencode/opencode.json", .before = "{\"theme\":\"x\"}", .after = "{\"theme\":\"x\", " ++ opencode ++ "}" },
+    };
+    for (cases) |case| {
+        const path = try std.fs.path.join(testing.allocator, &.{ env.home, case.file });
+        defer testing.allocator.free(path);
+        try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(path).?);
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = case.before });
+        // The second run reads what the first one wrote, so it fails on a file
+        // that is no longer JSON.
+        for (0..2) |_| {
+            try testing.expectEqual(exit_ok, runWith(testing.allocator, &.{ case.harness, "--apply" }, apply));
+            const written = (try readOptional(testing.allocator, path)).?;
+            defer testing.allocator.free(written);
+            try testing.expectEqualStrings(case.after, written);
+        }
+    }
 }
 
 test "setup dry run changes nothing and leaves the skill alone" {
