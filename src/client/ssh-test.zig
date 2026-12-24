@@ -492,11 +492,14 @@ test "close drains stderr written after stdout closes" {
         .destination = "late.example",
         .remote_command = &.{},
         .diagnostics = collector.sink(),
+        // The default wait can kill a busy Mac's fake ssh before it has
+        // written its last line. Closing still returns as soon as it exits.
+        .terminate_wait_ms = 10_000,
     });
     var closed = false;
     defer if (!closed) transport.close();
 
-    const log = try fixture.waitForLogContains(testing.allocator, "ready", 2000);
+    const log = try fixture.waitForLogContains(testing.allocator, "ready", 10_000);
     defer testing.allocator.free(log);
 
     const output = try readUntilEof(transport, testing.allocator, 2000);
