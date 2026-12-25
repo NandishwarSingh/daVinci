@@ -301,15 +301,26 @@ pub fn init(
 /// The app endpoint's socket path: `DAVINCI_APP_SOCKET`, else `app.sock`
 /// beside `DAVINCI_SOCKET`, else beside the account daemon socket.
 pub fn socketPath(allocator: std.mem.Allocator) ![:0]u8 {
-    if (envNonEmpty("DAVINCI_APP_SOCKET")) |path| {
-        return allocator.dupeSentinel(u8, path, 0);
-    }
-    if (envNonEmpty("DAVINCI_SOCKET")) |daemon_path| {
-        const dir = std.fs.path.dirname(daemon_path) orelse return error.NoHome;
-        return std.fmt.allocPrintSentinel(allocator, "{s}/app.sock", .{dir}, 0);
-    }
+    const app_socket = envNonEmpty("DAVINCI_APP_SOCKET");
+    const daemon_socket = envNonEmpty("DAVINCI_SOCKET");
+    if (app_socket != null or daemon_socket != null)
+        return socketPathFrom(allocator, app_socket, daemon_socket, null);
+
     const daemon = try @import("unix.zig").socketPath(allocator);
     defer allocator.free(daemon);
+    return socketPathFrom(allocator, null, null, daemon);
+}
+
+fn socketPathFrom(
+    allocator: std.mem.Allocator,
+    app_socket: ?[]const u8,
+    daemon_socket: ?[]const u8,
+    default_daemon_socket: ?[]const u8,
+) ![:0]u8 {
+    if (app_socket) |path| {
+        if (path.len != 0) return allocator.dupeSentinel(u8, path, 0);
+    }
+    const daemon = daemon_socket orelse default_daemon_socket orelse return error.NoHome;
     const dir = std.fs.path.dirname(daemon) orelse return error.NoHome;
     return std.fmt.allocPrintSentinel(allocator, "{s}/app.sock", .{dir}, 0);
 }
@@ -619,10 +630,33 @@ fn tmpDirPath(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]u8 {
     return allocator.dupe(u8, buffer[0..length]);
 }
 
-test "socket path prefers DAVINCI_APP_SOCKET then the daemon directory" {
-    const path = try socketPath(testing.allocator);
-    defer testing.allocator.free(path);
-    try testing.expect(std.mem.endsWith(u8, path, "/app.sock"));
+test "socket path selection uses explicit profile paths" {
+    const explicit = try socketPathFrom(
+        testing.allocator,
+        "/tmp/daVinci-test/app-custom.sock",
+        "/tmp/daVinci-test/run/davincid.sock",
+        null,
+    );
+    defer testing.allocator.free(explicit);
+    try testing.expectEqualStrings("/tmp/daVinci-test/app-custom.sock", explicit);
+
+    const beside_daemon = try socketPathFrom(
+        testing.allocator,
+        null,
+        "/tmp/daVinci-test/run/davincid.sock",
+        null,
+    );
+    defer testing.allocator.free(beside_daemon);
+    try testing.expectEqualStrings("/tmp/daVinci-test/run/app.sock", beside_daemon);
+
+    const default_profile = try socketPathFrom(
+        testing.allocator,
+        null,
+        null,
+        "/tmp/daVinci-test-default/run/davincid.sock",
+    );
+    defer testing.allocator.free(default_profile);
+    try testing.expectEqualStrings("/tmp/daVinci-test-default/run/app.sock", default_profile);
 }
 
 test "call performs the app handshake and returns result json" {

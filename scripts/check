@@ -10,8 +10,13 @@ set -eu
 cd "$(dirname "$0")/.."
 
 davincid=zig-out/bin/davincid
-log=$(mktemp "${TMPDIR:-/tmp}/davinci-check.XXXXXX")
-trap 'rm -f "$log"' EXIT INT TERM
+test_state=$(mktemp -d "${TMPDIR:-/tmp}/davinci-check.XXXXXX")
+mkdir -p "$test_state/run"
+log=$test_state/check.log
+export DAVINCI_STATE_DIR=$test_state
+export DAVINCI_SOCKET=$test_state/run/davincid.sock
+export DAVINCI_APP_SOCKET=$test_state/run/app.sock
+trap 'rm -rf "$test_state"' EXIT INT TERM
 
 # Run one named step. Its output is shown only if it fails, so a passing run
 # stays one line per step.

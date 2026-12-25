@@ -490,22 +490,6 @@ test "initialize answers with a supported protocol version and instructions" {
 }
 
 test "unknown method is a json-rpc error and tools/call failure is a result" {
-    // A developer machine may have a daVinci app running; force the
-    // not-running path this test exercises.
-    const previous_app_socket = if (std.c.getenv("DAVINCI_APP_SOCKET")) |value|
-        try testing.allocator.dupeSentinel(u8, std.mem.span(value), 0)
-    else
-        null;
-    defer if (previous_app_socket) |value| {
-        _ = setenv("DAVINCI_APP_SOCKET", value.ptr, 1);
-        testing.allocator.free(value);
-    } else {
-        _ = unsetenv("DAVINCI_APP_SOCKET");
-    };
-    const missing_socket = try testing.allocator.dupeSentinel(u8, "/nonexistent/davinci-test-app.sock", 0);
-    defer testing.allocator.free(missing_socket);
-    _ = setenv("DAVINCI_APP_SOCKET", missing_socket.ptr, 1);
-
     var in: std.Io.Reader = .fixed(
         "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"nope\"}\n" ++
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"davinci_actions\",\"arguments\":{}}}\n" ++
@@ -542,6 +526,24 @@ test "a lost app connection is resent only when the request was never written" {
 }
 
 test "scripted stdio session calls every tool against fake app and daemon" {
+    var temp_state = testing.tmpDir(.{});
+    defer temp_state.cleanup();
+    var state_dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const state_dir_len = try temp_state.dir.realPath(testing.io, &state_dir_buffer);
+    const state_dir = try testing.allocator.dupeSentinel(u8, state_dir_buffer[0..state_dir_len], 0);
+    defer testing.allocator.free(state_dir);
+    const previous_state_dir = if (std.c.getenv("DAVINCI_STATE_DIR")) |value|
+        try testing.allocator.dupeSentinel(u8, std.mem.span(value), 0)
+    else
+        null;
+    defer if (previous_state_dir) |value| {
+        _ = setenv("DAVINCI_STATE_DIR", value.ptr, 1);
+        testing.allocator.free(value);
+    } else {
+        _ = unsetenv("DAVINCI_STATE_DIR");
+    };
+    if (setenv("DAVINCI_STATE_DIR", state_dir.ptr, 1) != 0) return error.TestSetup;
+
     const pane_id = "11111111111111111111111111111111";
     const app_steps = [_]app_endpoint.FakeApp.Step{
         .{ .method = "actions.list", .reply = .{ .result = "{\"actions\":[{\"id\":\"split-right\"}]}" } },
