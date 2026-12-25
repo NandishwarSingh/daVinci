@@ -642,7 +642,7 @@ Two rules hold in every phase:
 ## P34 — Agents at the centre
 
 - [ ] **P34.1 Agent overview.** #846. Maintainer. Needs P22.3. Every agent pane on every machine: working, needs you, failed or done.
-- [ ] **P34.2 Review an agent's changes.** #847. The worktree diff as data; a comment on a line is typed to that agent.
+- [x] **P34.2 Review an agent's changes.** #847. The worktree diff as data; a comment on a line is typed to that agent.
 - [ ] **P34.3 Review pane view.** #848. Maintainer. Needs P34.2. A keyboard-first diff beside the agent's terminal.
 
 ## P18 — After the first public release, only if the product bar passes

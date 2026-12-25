@@ -1253,10 +1253,15 @@ fn toolWorktree(state: *Call) ![]u8 {
         return std.json.Stringify.valueAlloc(state.env.allocator, Out{ .path = added.path, .branch = added.branch }, .{});
     }
     if (std.mem.eql(u8, op, "list")) {
-        var repo: ?[]u8 = null;
-        defer if (repo) |path| state.env.allocator.free(path);
-        repo = agents.paneCwdFor(state.env.allocator, null) catch null;
-        const list = worktree.worktreeList(state.env.allocator, repo orelse "") catch {
+        var owned_repo: ?[]u8 = null;
+        defer if (owned_repo) |path| state.env.allocator.free(path);
+        const repo_arg: []const u8 = if (state.stringArg("repo")) |given|
+            given
+        else blk: {
+            owned_repo = agents.paneCwdFor(state.env.allocator, null) catch null;
+            break :blk owned_repo orelse "";
+        };
+        const list = worktree.worktreeList(state.env.allocator, repo_arg) catch {
             return state.fail(
                 if (agents.lastErrorCode().len != 0) agents.lastErrorCode() else "error",
                 if (agents.lastErrorMessage().len != 0) agents.lastErrorMessage() else "could not list worktrees",
@@ -1279,10 +1284,15 @@ fn toolWorktree(state: *Call) ![]u8 {
         defer if (resolved) |path| state.env.allocator.free(path);
         if (target == null) {
             const branch = state.stringArg("branch") orelse return state.fail("invalid_params", "worktree remove needs a path or branch");
-            var repo: ?[]u8 = null;
-            defer if (repo) |path| state.env.allocator.free(path);
-            repo = agents.paneCwdFor(state.env.allocator, null) catch null;
-            const list = worktree.worktreeList(state.env.allocator, repo orelse "") catch {
+            var owned_repo: ?[]u8 = null;
+            defer if (owned_repo) |path| state.env.allocator.free(path);
+            const repo_arg: []const u8 = if (state.stringArg("repo")) |given|
+                given
+            else blk: {
+                owned_repo = agents.paneCwdFor(state.env.allocator, null) catch null;
+                break :blk owned_repo orelse "";
+            };
+            const list = worktree.worktreeList(state.env.allocator, repo_arg) catch {
                 return state.fail("error", "could not list worktrees");
             };
             defer worktree.freeWorktrees(state.env.allocator, list);
@@ -1305,7 +1315,107 @@ fn toolWorktree(state: *Call) ![]u8 {
         const Out = struct { removed: bool, path: []const u8 };
         return std.json.Stringify.valueAlloc(state.env.allocator, Out{ .removed = true, .path = target.? }, .{});
     }
-    return state.fail("invalid_params", "op must be add, list or remove");
+    if (std.mem.eql(u8, op, "diff")) {
+        var diff = worktree.worktreeDiff(state.env.allocator, .{
+            .path = state.stringArg("path"),
+            .branch = state.stringArg("branch"),
+            .repo = state.stringArg("repo"),
+            .of = state.stringArg("pane"),
+            .base = state.stringArg("base"),
+            .file = state.stringArg("file"),
+        }) catch {
+            return state.fail(
+                if (agents.lastErrorCode().len != 0) agents.lastErrorCode() else "error",
+                if (agents.lastErrorMessage().len != 0) agents.lastErrorMessage() else "could not diff the worktree",
+            );
+        };
+        defer diff.deinit(state.env.allocator);
+        return std.json.Stringify.valueAlloc(state.env.allocator, diff, .{ .emit_null_optional_fields = false });
+    }
+    if (std.mem.eql(u8, op, "comment")) {
+        const pane = state.stringArg("pane") orelse return state.fail("invalid_params", "worktree comment needs a pane");
+        if (pane.len == 0) return state.fail("invalid_params", "worktree comment needs a pane");
+        const file = state.stringArg("file") orelse return state.fail("invalid_params", "worktree comment needs a file");
+        const line = state.intArg("line") orelse return state.fail("invalid_params", "worktree comment needs a line");
+        if (line == 0) return state.fail("invalid_params", "line must be at least 1");
+        const comment = state.stringArg("comment") orelse return state.fail("invalid_params", "worktree comment needs comment text");
+        const removed = state.boolArg("removed") orelse false;
+        const wait = state.boolArg("wait") orelse false;
+        const timeout_ms = state.intArg("timeout_ms") orelse 120_000;
+
+        const message = worktree.formatLineComment(state.env.allocator, file, line, removed, comment) catch {
+            return state.fail(
+                if (agents.lastErrorCode().len != 0) agents.lastErrorCode() else "invalid_params",
+                if (agents.lastErrorMessage().len != 0) agents.lastErrorMessage() else "invalid comment parameters",
+            );
+        };
+        defer state.env.allocator.free(message);
+
+        var client = try state.daemon();
+        defer client.deinit();
+        const pane_id = try state.resolvePane(&client, pane);
+        defer state.env.allocator.free(pane_id);
+
+        var screen_before: ?[]u8 = null;
+        defer if (screen_before) |bytes| state.env.allocator.free(bytes);
+        if (wait) {
+            screen_before = state.readPane(&client, pane_id, .screen, null) catch null;
+        }
+
+        try state.sendText(&client, pane_id, message);
+        try state.sendEnter(&client, pane_id);
+
+        var reply: ?[]u8 = null;
+        defer if (reply) |bytes| state.env.allocator.free(bytes);
+        if (wait) {
+            const start = nowMs();
+            var last_change = start;
+            var last_screen: ?[]u8 = null;
+            defer if (last_screen) |bytes| state.env.allocator.free(bytes);
+            while (true) {
+                const screen = state.readPane(&client, pane_id, .screen, null) catch break;
+                if (last_screen) |previous| {
+                    const changed = !std.mem.eql(u8, previous, screen);
+                    state.env.allocator.free(previous);
+                    last_screen = screen;
+                    if (changed) last_change = nowMs();
+                } else {
+                    last_screen = screen;
+                }
+                const now = nowMs();
+                if (now - last_change >= 500) break;
+                if (now - start >= timeout_ms) break;
+                sleepMs(200);
+            }
+            if (last_screen) |after| {
+                const changed = if (screen_before) |before| !std.mem.eql(u8, before, after) else after.len != 0;
+                if (changed) {
+                    const trimmed = std.mem.trim(u8, after, "\n");
+                    if (trimmed.len != 0) reply = try state.env.allocator.dupe(u8, trimmed);
+                }
+            }
+        }
+
+        const Out = struct {
+            sent: bool,
+            pane_id: []const u8,
+            file: []const u8,
+            line: u32,
+            removed: bool,
+            message: []const u8,
+            reply: ?[]const u8 = null,
+        };
+        return std.json.Stringify.valueAlloc(state.env.allocator, Out{
+            .sent = true,
+            .pane_id = pane_id,
+            .file = file,
+            .line = line,
+            .removed = removed,
+            .message = message,
+            .reply = reply,
+        }, .{ .emit_null_optional_fields = false });
+    }
+    return state.fail("invalid_params", "op must be add, list, remove, diff or comment");
 }
 
 fn toolFind(state: *Call) ![]u8 {
@@ -1754,7 +1864,7 @@ const tab_op_values = [_][]const u8{ "new", "close", "rename", "select", "move",
 const window_op_values = [_][]const u8{ "new", "close", "rename", "select", "list" };
 const machine_op_values = [_][]const u8{ "list", "add", "remove", "connect", "disconnect", "open" };
 const machine_kind_values = [_][]const u8{ "window", "tab", "pane" };
-const worktree_op_values = [_][]const u8{ "add", "list", "remove" };
+const worktree_op_values = [_][]const u8{ "add", "list", "remove", "diff", "comment" };
 
 fn anyValue(a: std.mem.Allocator, description: []const u8) !std.json.Value {
     var object: std.json.ObjectMap = .empty;
@@ -1999,12 +2109,20 @@ pub fn writeToolsList(allocator: std.mem.Allocator, writer: *std.Io.Writer, cata
         var props = Props.init(a);
         try props.add("op", try enumValue(a, "Operation", &worktree_op_values), true);
         try props.add("branch", try typeValue(a, "string", "Branch name"), false);
-        try props.add("base", try typeValue(a, "string", "Revision to start from"), false);
+        try props.add("base", try typeValue(a, "string", "Revision to start from or diff against"), false);
         try props.add("path", try typeValue(a, "string", "Worktree path"), false);
+        try props.add("repo", try typeValue(a, "string", "Repository path override"), false);
         try props.add("force", try typeValue(a, "boolean", "Remove even when dirty"), false);
+        try props.add("file", try typeValue(a, "string", "Relative file path for diff filter or comment"), false);
+        try props.add("line", try typeValue(a, "integer", "1-based line number for comment"), false);
+        try props.add("removed", try typeValue(a, "boolean", "True when commenting on a removed line"), false);
+        try props.add("pane", try typeValue(a, "string", "Target agent pane ID or prefix"), false);
+        try props.add("comment", try typeValue(a, "string", "Review comment text"), false);
+        try props.add("wait", try typeValue(a, "boolean", "Wait for pane output to settle after commenting"), false);
+        try props.add("timeout_ms", try typeValue(a, "integer", "Wait timeout in milliseconds"), false);
         try list.append(a, .{
             .name = "davinci_worktree",
-            .description = "daVinci: git worktrees - add, list or remove a worktree",
+            .description = "daVinci: git worktrees - add, list, remove, diff changes or comment on a line",
             .schema = try props.finish(),
         });
     }
@@ -2233,4 +2351,115 @@ test "davinci_agent_message marks a reply cut short by its timeout" {
     defer testing.allocator.free(result.json);
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings("{\"sent\":true,\"reply\":\"step 1\",\"timed_out\":true}", result.json);
+}
+
+test "davinci_worktree schema exposes diff and comment operations" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try writeToolsList(testing.allocator, &out.writer, .{});
+    const text = out.written();
+    try testing.expect(std.mem.indexOf(u8, text, "\"davinci_worktree\"") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\"diff\"") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\"comment\"") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\"repo\"") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\"file\"") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\"line\"") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\"removed\"") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\"timeout_ms\"") != null);
+}
+
+test "davinci_worktree diff returns structured JSON for a temp git repo" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(testing.io, &buf);
+    const root = buf[0..len];
+    const repo = try std.fs.path.join(testing.allocator, &.{ root, "repo" });
+    defer testing.allocator.free(repo);
+    try std.Io.Dir.cwd().createDirPath(testing.io, repo);
+    const init = try std.process.run(testing.allocator, testing.io, .{ .argv = &.{ "git", "init", "-q", "-b", "main", repo } });
+    defer {
+        testing.allocator.free(init.stdout);
+        testing.allocator.free(init.stderr);
+    }
+    try testing.expect(init.term.success());
+
+    const tracked = try std.fs.path.join(testing.allocator, &.{ repo, "app.zig" });
+    defer testing.allocator.free(tracked);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = tracked, .data = "pub fn main() void {}\n" });
+    const add = try std.process.run(testing.allocator, testing.io, .{ .argv = &.{ "git", "-C", repo, "add", "app.zig" } });
+    defer {
+        testing.allocator.free(add.stdout);
+        testing.allocator.free(add.stderr);
+    }
+    try testing.expect(add.term.success());
+    const commit = try std.process.run(testing.allocator, testing.io, .{ .argv = &.{ "git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "init" } });
+    defer {
+        testing.allocator.free(commit.stdout);
+        testing.allocator.free(commit.stderr);
+    }
+    try testing.expect(commit.term.success());
+
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = tracked, .data = "pub fn main() void { _ = 1; }\n" });
+    const extra = try std.fs.path.join(testing.allocator, &.{ repo, "new.txt" });
+    defer testing.allocator.free(extra);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = extra, .data = "hello\n" });
+
+    const args_json = try std.json.Stringify.valueAlloc(testing.allocator, .{
+        .op = "diff",
+        .path = repo,
+        .base = "HEAD",
+    }, .{});
+    defer testing.allocator.free(args_json);
+    const result = call(.{ .allocator = testing.allocator, .io = testing.io }, "davinci_worktree", args_json);
+    defer testing.allocator.free(result.json);
+    try testing.expect(!result.is_error);
+    try testing.expect(std.mem.indexOf(u8, result.json, "\"files_total\":2") != null);
+    try testing.expect(std.mem.indexOf(u8, result.json, "\"app.zig\"") != null);
+    try testing.expect(std.mem.indexOf(u8, result.json, "\"new.txt\"") != null);
+    try testing.expect(std.mem.indexOf(u8, result.json, "\"untracked\"") != null);
+}
+
+test "davinci_worktree comment validates args and sends one message plus Enter" {
+    const FakeDaemon = @import("test-server.zig");
+    const bad_cases = [_][]const u8{
+        "{\"op\":\"comment\",\"file\":\"a.zig\",\"line\":1,\"comment\":\"hi\"}",
+        "{\"op\":\"comment\",\"pane\":\"11111111\",\"file\":\"../a.zig\",\"line\":1,\"comment\":\"hi\"}",
+        "{\"op\":\"comment\",\"pane\":\"11111111\",\"file\":\"a.zig\",\"line\":0,\"comment\":\"hi\"}",
+        "{\"op\":\"comment\",\"pane\":\"11111111\",\"file\":\"a.zig\",\"line\":2,\"comment\":\" \\n\\t \"}",
+        "{\"op\":\"comment\",\"pane\":\"11111111\",\"line\":2,\"comment\":\"hi\"}",
+        "{\"op\":\"comment\",\"pane\":\"11111111\",\"file\":\"a.zig\",\"line\":2}",
+    };
+    for (bad_cases) |bad| {
+        const res = call(.{ .allocator = testing.allocator, .io = testing.io }, "davinci_worktree", bad);
+        defer testing.allocator.free(res.json);
+        try testing.expect(res.is_error);
+        try testing.expect(std.mem.indexOf(u8, res.json, "invalid_params") != null);
+    }
+
+    const windows = "{\"revision\":1,\"windows\":[{\"window_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"title\":\"work\",\"tabs\":[{\"tab_id\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"panes\":[{\"pane_id\":\"11111111111111111111111111111111\",\"kind\":\"terminal\"}]}]}]}";
+    const steps = [_]FakeDaemon.Step{
+        .{ .method = .@"window.list", .reply = .{ .result = windows } },
+        .{ .method = .@"pane.send", .reply = .{ .result = "{}" } },
+        .{ .method = .@"pane.send", .reply = .{ .result = "{}" } },
+    };
+    var script: FakeDaemon.Script = .{ .steps = &steps };
+    defer script.deinit(testing.allocator);
+    var fake = FakeDaemon.Fake.init(testing.allocator, &script);
+    defer fake.deinit();
+
+    const result = call(.{
+        .allocator = testing.allocator,
+        .io = testing.io,
+        .connector = fake.connector(),
+    }, "davinci_worktree", "{\"op\":\"comment\",\"pane\":\"11111111\",\"file\":\"src/a.zig\",\"line\":9,\"removed\":true,\"comment\":\"keep\\nthis line\"}");
+    defer testing.allocator.free(result.json);
+    try testing.expect(!result.is_error);
+    try testing.expectEqual(@as(usize, steps.len), script.index);
+    try testing.expectEqual(protocol.control.Method.@"window.list", script.calls.items[0]);
+    try testing.expectEqual(protocol.control.Method.@"pane.send", script.calls.items[1]);
+    try testing.expectEqual(protocol.control.Method.@"pane.send", script.calls.items[2]);
+    try testing.expect(std.mem.indexOf(u8, result.json, "\"sent\":true") != null);
+    try testing.expect(std.mem.indexOf(u8, result.json, "Review comment on src/a.zig:9 (removed): keep this line") != null);
+    try testing.expect(std.mem.indexOf(u8, result.json, "[from agent") == null);
 }
