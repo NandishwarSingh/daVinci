@@ -6,6 +6,8 @@
 
 const std = @import("std");
 const app_endpoint = @import("app-endpoint.zig");
+const connection = @import("connection.zig");
+const mcp_tools = @import("mcp-tools.zig");
 
 pub const exit_ok: u8 = 0;
 pub const exit_error: u8 = 1;
@@ -25,6 +27,8 @@ pub const Options = struct {
     no_app: bool = false,
     /// Override the state directory for the config file.
     state_dir: ?[]const u8 = null,
+    /// A daemon connector for tests. Null uses the CLI's own daemon socket.
+    connector: ?connection.Connector = null,
 };
 
 const Context = struct {
@@ -106,7 +110,7 @@ fn appErrorMessage(failure: app_endpoint.Error) []const u8 {
 
 fn exitForApp(failure: app_endpoint.Error, code: []const u8) u8 {
     if (std.mem.eql(u8, code, "app_not_running") or std.mem.eql(u8, code, "not_found")) return exit_not_found;
-    if (std.mem.eql(u8, code, "timeout")) return exit_timeout;
+    if (std.mem.eql(u8, code, "timeout") or std.mem.eql(u8, code, "Timeout")) return exit_timeout;
     if (std.mem.eql(u8, code, "invalid_params") or std.mem.eql(u8, code, "invalid_request") or
         std.mem.eql(u8, code, "unknown_method")) return exit_usage;
     return switch (failure) {
@@ -1430,6 +1434,77 @@ fn execMachine(allocator: std.mem.Allocator, argv: []const []const u8, options: 
         options.out.writeAll("\n") catch {};
     }
     return exit_ok;
+}
+
+pub const ToolReply = union(enum) {
+    /// The tool's result, owned by the caller.
+    json: []u8,
+    /// The tool failed, and the reason is already on `options.err`.
+    exit: u8,
+};
+
+/// Runs one of the tools behind `davinci mcp`, so a command does exactly what
+/// an agent gets from the same tool. `arguments` is a JSON object.
+pub fn runTool(allocator: std.mem.Allocator, tool: []const u8, arguments: []const u8, options: Options) ToolReply {
+    var ctx: Context = .{ .allocator = allocator, .options = options };
+    var handle = acquireApp(allocator, options);
+    defer handle.deinit();
+    if (handle.failure) |failure| return .{ .exit = reportAppFailure(&ctx, failure, "", "") };
+
+    const result = mcp_tools.call(.{
+        .allocator = allocator,
+        .io = options.io,
+        .connector = options.connector,
+        .app = handle.conn(),
+    }, tool, arguments);
+    if (!result.is_error) return .{ .json = result.json };
+    defer allocator.free(result.json);
+
+    const parsed = parseJsonValue(allocator, result.json) orelse return .{ .exit = protocolError(&ctx) };
+    defer parsed.deinit();
+    const failure = switch (parsed.value) {
+        .object => |object| object.get("error") orelse return .{ .exit = protocolError(&ctx) },
+        else => return .{ .exit = protocolError(&ctx) },
+    };
+    if (failure != .object) return .{ .exit = protocolError(&ctx) };
+    return .{ .exit = reportAppFailure(
+        &ctx,
+        error.CallFailed,
+        stringField(failure.object, "code") orelse "error",
+        stringField(failure.object, "message") orelse "",
+    ) };
+}
+
+/// A new tab or pane, and the window it was added to.
+pub const Added = struct { window: []const u8, id: []const u8 };
+
+/// Asks a running app to read the daemon's layout again. With `added` it then
+/// waits until the app shows that ID, so the next command can act on it. An
+/// app that doesn't have the window has nothing to show.
+pub fn syncApp(allocator: std.mem.Allocator, added: ?Added, options: Options) void {
+    var handle = acquireApp(allocator, options);
+    defer handle.deinit();
+    const conn = handle.conn() orelse return;
+    const synced = conn.call("app.sync", "{}") catch return;
+    allocator.free(synced);
+
+    const wanted = added orelse return;
+    var attempt: usize = 0;
+    while (attempt < 150) : (attempt += 1) {
+        const state = conn.call("app.state", "{}") catch return;
+        defer allocator.free(state);
+        if (std.mem.indexOf(u8, state, wanted.window) == null) return;
+        if (std.mem.indexOf(u8, state, wanted.id) != null) return;
+        var none = [_]std.c.pollfd{};
+        _ = std.c.poll(&none, 0, 10);
+    }
+}
+
+/// Whether an app answers on the endpoint.
+pub fn appRuns(allocator: std.mem.Allocator, options: Options) bool {
+    var handle = acquireApp(allocator, options);
+    defer handle.deinit();
+    return handle.conn() != null;
 }
 
 const testing = std.testing;

@@ -17,10 +17,10 @@ daVinci controls sessions that keep running in the background.
 
 Usage: davinci [--json] [--on <host>] <command> [options]
 Commands:
-  new                 Create a window, tab and terminal pane
+  new                 Create a window, tab and terminal pane (--count, --direction, --command)
   ls                  List windows, tabs and panes
   attach <pane>       Attach to a pane (detach: Ctrl-\\ then d)
-  split <pane> [dir]  Split a pane (right, down, left, up)
+  split <pane> [dir]  Split a pane (right, down, left, up; --count, --cwd, --command)
   close <id>          Close a pane (--tab, --window)
   undo [id]           Restore the most recent close
   open <url>          Open a browser pane
@@ -32,7 +32,7 @@ Commands:
   stop                Stop the daemon and all sessions
   doctor              Check the app's privacy identity and descriptions
   version             Show the release version and build
-  agents              state, actions, config, mcp, agent, worktree, setup (davinci help agents)
+  agents              tab, window, state, actions, config, mcp, agent, worktree, setup (davinci help agents)
   help                Show this help
 DAVINCI_SOCKET (when non-empty) selects the daemon socket, including auto-start.
 IDs accept a short hexadecimal prefix. Options:
@@ -48,8 +48,8 @@ Exit codes: 0 ok, 1 error, 2 usage, 3 not found, 4 timeout
 ## Conventions
 
 - **IDs.** A window, tab and pane ID is 32 hexadecimal digits. `ls` prints the
-  first 8 digits; `attach`, `split`, `close`, `send`, `read` and `wait` accept
-  any unique prefix. `undo` also accepts the full 32-digit ID of the pane that
+  first 8 digits; `attach`, `split`, `close`, `tab`, `window`, `send`, `read`
+  and `wait` accept any unique prefix. `undo` also accepts the full 32-digit ID of the pane that
   was closed.
 - **Daemon.** A command that needs the daemon connects to
   `~/Library/Application Support/daVinci/run/davincid.sock`, or to
@@ -83,6 +83,7 @@ Create a window, a tab and one terminal pane.
 ```sh
 davinci new
 davinci new --title build --tab-title api --cwd ~/src/api
+davinci new --count 4 --cwd ~/src/api --command 'make test'
 ```
 
 | Option | Meaning |
@@ -90,6 +91,9 @@ davinci new --title build --tab-title api --cwd ~/src/api
 | `--title <text>` | Window title (at most 1 KiB). |
 | `--tab-title <text>` | Tab title (at most 1 KiB). |
 | `--cwd <path>` | Starting directory (at most 4 KiB). The shell's own startup then applies. |
+| `--count <n>` | How many panes to create, from 1 through 64. |
+| `--direction <dir>` | Where each further pane goes: `right`, `down`, `left` or `up`, for at most 33 panes. Without it, several panes form a grid. |
+| `--command <text>` | Typed into every new pane, followed by Enter (at most 32 KiB). |
 
 Without options the pane starts in the daemon's login directory, which is the
 account home unless the shell changes it. Output is:
@@ -98,7 +102,11 @@ account home unless the shell changes it. Output is:
 window <id> tab <id> pane <id>
 ```
 
-With `--json` the result object has `window_id`, `tab_id` and `pane_id`.
+With `--count` each further pane prints as `new pane <id>`. If one can't be
+created the command fails, and the panes made before it stay open.
+
+With `--json` the result object has `window_id`, `tab_id` and `pane_id`, and
+with `--count` or `--command` also `pane_ids`.
 
 ### `davinci ls`
 
@@ -138,10 +146,15 @@ Split a pane. The direction is a positional word or a flag, defaulting to
 ```sh
 davinci split 1a2b3c4d down
 davinci split --up 1a2b3c4d
+davinci split 1a2b3c4d --count 3 --command 'npm test'
 ```
 
 Directions: `right`, `down`, `left`, `up` (or `--right`, `--down`, `--left`,
 `--up`). The new pane prints as `new pane <id>`; JSON has `pane_id`.
+
+`--count <n>`, `--command <text>` and `--cwd <path>` work as in `davinci new`.
+Several panes without a direction form a grid; with one, 32 is the most. With
+any of these options, JSON also has `pane_ids`.
 
 ### `davinci close <id> [--pane|--tab|--window]`
 
@@ -157,6 +170,73 @@ davinci close --window 1a2b3c4d
 The CLI reads the current revision, then sends the close with
 `expected_revision`. If the layout changed in between, the daemon rejects the
 request instead of closing the wrong thing; rerun `ls` and try again.
+
+### `davinci tab` and `davinci session`
+
+List, create, close, rename, select and move tabs. The app calls the same thing
+a session, so `davinci session` is another spelling of `davinci tab`.
+
+```sh
+davinci tab list
+davinci tab new --title api --cwd ~/src/api --count 2 --command 'make test'
+davinci tab rename 1a2b3c4d build
+davinci tab select --pane "$DAVINCI_PANE"
+davinci tab move 1a2b3c4d 0
+davinci tab close 1a2b3c4d
+```
+
+| Command | Effect |
+|---|---|
+| `tab list` | One line per tab: its ID, its window, its pane count and its name. |
+| `tab new` | Add a tab, with the options below. |
+| `tab close <id>` | The same as `davinci close --tab <id>`; `davinci undo` restores it. |
+| `tab select <id>` | Bring the tab and its window to the front. |
+| `tab rename <id> <name>` | Set the session name, and switch its window to that tab. The app takes one word of lowercase letters that no other session uses. |
+| `tab move <id> <index>` | Move the tab to a position, counted from 0. `--window <id>` moves it to another window. |
+
+Commands that take a tab `<id>` accept `--pane <id>` instead, for the tab that
+holds that pane.
+
+| Option of `tab new` | Meaning |
+|---|---|
+| `--window <id>` | The window to add to. |
+| `--pane <id>` | Add to the window that holds this pane. |
+| `--index <n>` | Position in the window, counted from 0. The default is last. |
+| `--title <text>` | Tab title (at most 1 KiB). |
+| `--cwd`, `--count`, `--direction`, `--command` | As in `davinci new`. |
+
+Without `--window` or `--pane` the tab goes to the window this command runs in,
+and outside a pane to the first window that `davinci ls` prints. `tab new`
+prints the same line as `davinci new`.
+
+`list`, `new`, `close` and `move` work without the app. `select` and `rename`
+need it, and exit `3` when it is not running; without it `list` has no names.
+With the app running `list` prints the tabs the app shows, and it can take the
+app about two seconds to notice a tab that was closed or moved to another
+window.
+
+### `davinci window`
+
+List, create, close, rename and select the app's windows. These need the app and
+exit `3` when it is not running.
+
+```sh
+davinci window list
+davinci window new
+davinci window rename 1a2b3c4d build
+davinci window select 1a2b3c4d
+davinci window close 1a2b3c4d
+```
+
+`window new` prints the same line as `davinci new`, and opens the window on
+screen. `window rename` names the session selected in that window, by the same
+rules as `tab rename`. `window close` does what the red button does: the window
+goes away and its sessions keep running. `davinci close --window` closes the
+sessions too.
+
+`tab select`, `tab rename`, `tab close` and the `window` commands also act on
+tabs and windows of a connected machine while the app runs. The local daemon
+doesn't list those, so give their full 32-digit ID from `--json`.
 
 ### `davinci undo [id]`
 
@@ -413,11 +493,21 @@ standard error and use the same exit codes; they are not wrapped in JSON.
 
 | Command | Result fields |
 |---|---|
-| `new` | `window_id`, `tab_id`, `pane_id` |
+| `new` | `window_id`, `tab_id`, `pane_id`; with `--count` or `--command`, `pane_ids` |
 | `ls` | `revision`, `windows` |
-| `split` | `pane_id` |
+| `split` | `pane_id`; with `--count`, `--command` or `--cwd`, `pane_ids` |
 | `close` | The daemon's close result |
 | `undo` | `restored_id`, `kind` |
+| `tab list` | `tabs` (with `window_id`, `tab_id`, `title`, `pane_ids`) |
+| `tab new` | `window_id`, `tab_id`, `pane_id`, `pane_ids`, `revision` |
+| `tab close`, `tab move` | `revision`; `tab_id` and `closed` for a tab on a connected machine |
+| `tab select` | `tab_id`, `window_id`, `focused_pane` |
+| `tab rename` | `tab_id`, `window_id`, `name` |
+| `window list` | The app state: `windows`, `key_window` and more |
+| `window new` | `window_id`, `tab_id`, `pane_id` |
+| `window close` | `window_id`, `closed` |
+| `window select` | `window_id`, `focused_pane` |
+| `window rename` | `window_id`, `tab_id`, `title` |
 | `open` | The created window, tab and pane IDs |
 | `send` | Empty object |
 | `read` | `text`, `truncated` |

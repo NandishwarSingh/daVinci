@@ -18,10 +18,66 @@ pub const Direction = enum {
 
 pub const Target = enum { pane, tab, window };
 
+/// The most panes one command creates, the same limit as the agent tools.
+pub const pane_count_max: u8 = 64;
+
 pub const NewOptions = struct {
     title: ?[]const u8 = null,
     tab_title: ?[]const u8 = null,
     cwd: ?[]const u8 = null,
+    /// Typed into every new pane, followed by Enter.
+    command: ?[]const u8 = null,
+    /// Null means one pane and the plain output.
+    count: ?u8 = null,
+    /// Where each further pane goes. Null lays them out as a grid.
+    direction: ?Direction = null,
+};
+
+pub const SplitOptions = struct {
+    pane: []const u8,
+    direction: Direction = .right,
+    /// Several panes and no direction given: lay them out as a grid.
+    grid: bool = false,
+    cwd: ?[]const u8 = null,
+    command: ?[]const u8 = null,
+    /// Null means one pane and the plain output.
+    count: ?u8 = null,
+};
+
+/// A tab, named by its own ID or by a pane inside it.
+pub const TabTarget = union(enum) {
+    tab: []const u8,
+    pane: []const u8,
+};
+
+pub const TabNewOptions = struct {
+    /// The window to add to: this one, or the one that holds `pane`.
+    window: ?[]const u8 = null,
+    pane: ?[]const u8 = null,
+    index: ?u32 = null,
+    title: ?[]const u8 = null,
+    cwd: ?[]const u8 = null,
+    command: ?[]const u8 = null,
+    count: u8 = 1,
+    direction: ?Direction = null,
+};
+
+/// `davinci tab`, also spelled `davinci session`.
+pub const TabCommand = union(enum) {
+    list,
+    new: TabNewOptions,
+    close: TabTarget,
+    select: TabTarget,
+    rename: struct { target: TabTarget, name: []const u8 },
+    move: struct { target: TabTarget, index: u32, window: ?[]const u8 = null },
+};
+
+pub const WindowCommand = union(enum) {
+    list,
+    new,
+    close: []const u8,
+    select: []const u8,
+    rename: struct { window: []const u8, title: []const u8 },
 };
 
 pub const SendOptions = struct {
@@ -83,9 +139,11 @@ pub const Command = union(enum) {
     new: NewOptions,
     ls,
     attach: struct { pane: []const u8 },
-    split: struct { pane: []const u8, direction: Direction },
+    split: SplitOptions,
     close: struct { id: []const u8, target: Target },
     undo: struct { closed_id: ?[]const u8 },
+    tab: TabCommand,
+    window: WindowCommand,
     open: struct { url: []const u8, title: ?[]const u8 = null },
     send: SendOptions,
     read: ReadOptions,
@@ -216,8 +274,15 @@ pub fn parse(args: []const []const u8) ParseError!Parsed {
                 options.tab_title = try cursor.value();
             } else if (std.mem.eql(u8, token, "--cwd")) {
                 options.cwd = try cursor.value();
+            } else if (std.mem.eql(u8, token, "--command")) {
+                options.command = try commandValue(&cursor);
+            } else if (std.mem.eql(u8, token, "--count")) {
+                options.count = try countValue(&cursor);
+            } else if (std.mem.eql(u8, token, "--direction")) {
+                options.direction = try directionValue(&cursor);
             } else return error.UnknownOption;
         }
+        if (options.direction != null) try validLine((options.count orelse 1) - 1);
         if (options.title) |title| try validText(title, protocol.limits.title_max);
         if (options.tab_title) |title| try validText(title, protocol.limits.title_max);
         if (options.cwd) |cwd| try validText(cwd, protocol.limits.path_max);
@@ -338,6 +403,9 @@ pub fn parse(args: []const []const u8) ParseError!Parsed {
         var pane: ?[]const u8 = null;
         var direction: Direction = .right;
         var saw_direction = false;
+        var cwd: ?[]const u8 = null;
+        var command_text: ?[]const u8 = null;
+        var count: ?u8 = null;
         while (cursor.next()) |token| {
             if (std.mem.eql(u8, token, "--json")) {
                 json = true;
@@ -353,6 +421,12 @@ pub fn parse(args: []const []const u8) ParseError!Parsed {
             } else if (std.mem.eql(u8, token, "--down")) {
                 direction = .down;
                 saw_direction = true;
+            } else if (std.mem.eql(u8, token, "--cwd")) {
+                cwd = try cursor.value();
+            } else if (std.mem.eql(u8, token, "--command")) {
+                command_text = try commandValue(&cursor);
+            } else if (std.mem.eql(u8, token, "--count")) {
+                count = try countValue(&cursor);
             } else if (std.mem.startsWith(u8, token, "-")) {
                 return error.UnknownOption;
             } else if (pane == null) {
@@ -364,7 +438,26 @@ pub fn parse(args: []const []const u8) ParseError!Parsed {
         }
         const target = pane orelse return error.MissingArgument;
         try validIdPrefix(target);
-        return .{ .command = .{ .split = .{ .pane = target, .direction = direction } }, .json = json, .on = on };
+        if (cwd) |path| try validText(path, protocol.limits.path_max);
+        if (saw_direction) try validLine(count orelse 1);
+        return .{ .command = .{ .split = .{
+            .pane = target,
+            .direction = direction,
+            .grid = (count orelse 1) > 1 and !saw_direction,
+            .cwd = cwd,
+            .command = command_text,
+            .count = count,
+        } }, .json = json, .on = on };
+    }
+
+    if (std.mem.eql(u8, command, "tab") or std.mem.eql(u8, command, "session")) {
+        const tab = try parseTab(&cursor, &json);
+        return .{ .command = .{ .tab = tab }, .json = json, .on = on };
+    }
+
+    if (std.mem.eql(u8, command, "window")) {
+        const window = try parseWindow(&cursor, &json);
+        return .{ .command = .{ .window = window }, .json = json, .on = on };
     }
 
     if (std.mem.eql(u8, command, "close")) {
@@ -531,6 +624,192 @@ pub fn parse(args: []const []const u8) ParseError!Parsed {
     return error.UnknownCommand;
 }
 
+const TabOp = enum { list, new, close, select, rename, move };
+const WindowOp = enum { list, new, close, select, rename };
+
+fn parseTab(cursor: *Cursor, json: *bool) ParseError!TabCommand {
+    var buffer: [2][]const u8 = undefined;
+    switch (try parseOp(TabOp, cursor, json)) {
+        .list => {
+            try onlyJson(cursor, json);
+            return .list;
+        },
+        .new => return .{ .new = try parseTabNew(cursor, json) },
+        .close => {
+            const arguments = try tabArguments(cursor, json, buffer[0..1], null);
+            return .{ .close = arguments.target };
+        },
+        .select => {
+            const arguments = try tabArguments(cursor, json, buffer[0..1], null);
+            return .{ .select = arguments.target };
+        },
+        .rename => {
+            const arguments = try tabArguments(cursor, json, &buffer, null);
+            const name = arguments.rest[0];
+            try validName(name);
+            return .{ .rename = .{ .target = arguments.target, .name = name } };
+        },
+        .move => {
+            var window: ?[]const u8 = null;
+            const arguments = try tabArguments(cursor, json, &buffer, &window);
+            const index = try parseU32(arguments.rest[0]);
+            if (window) |id| try validIdPrefix(id);
+            return .{ .move = .{ .target = arguments.target, .index = index, .window = window } };
+        },
+    }
+}
+
+fn parseTabNew(cursor: *Cursor, json: *bool) ParseError!TabNewOptions {
+    var options: TabNewOptions = .{};
+    while (cursor.next()) |token| {
+        if (std.mem.eql(u8, token, "--json")) {
+            json.* = true;
+        } else if (std.mem.eql(u8, token, "--window")) {
+            if (options.window != null) return error.InvalidValue;
+            options.window = try cursor.value();
+        } else if (std.mem.eql(u8, token, "--pane")) {
+            if (options.pane != null) return error.InvalidValue;
+            options.pane = try cursor.value();
+        } else if (std.mem.eql(u8, token, "--index")) {
+            options.index = try parseU32(try cursor.value());
+        } else if (std.mem.eql(u8, token, "--title")) {
+            options.title = try cursor.value();
+        } else if (std.mem.eql(u8, token, "--cwd")) {
+            options.cwd = try cursor.value();
+        } else if (std.mem.eql(u8, token, "--command")) {
+            options.command = try commandValue(cursor);
+        } else if (std.mem.eql(u8, token, "--count")) {
+            options.count = try countValue(cursor);
+        } else if (std.mem.eql(u8, token, "--direction")) {
+            options.direction = try directionValue(cursor);
+        } else if (std.mem.startsWith(u8, token, "-")) {
+            return error.UnknownOption;
+        } else return error.UnexpectedArgument;
+    }
+    if (options.window != null and options.pane != null) return error.InvalidValue;
+    if (options.window) |id| try validIdPrefix(id);
+    if (options.pane) |id| try validIdPrefix(id);
+    if (options.title) |title| try validText(title, protocol.limits.title_max);
+    if (options.cwd) |cwd| try validText(cwd, protocol.limits.path_max);
+    if (options.direction != null) try validLine(options.count - 1);
+    return options;
+}
+
+fn parseWindow(cursor: *Cursor, json: *bool) ParseError!WindowCommand {
+    var buffer: [2][]const u8 = undefined;
+    switch (try parseOp(WindowOp, cursor, json)) {
+        .list => {
+            try onlyJson(cursor, json);
+            return .list;
+        },
+        .new => {
+            try onlyJson(cursor, json);
+            return .new;
+        },
+        .close => {
+            const given = try positionals(cursor, json, buffer[0..1], null, null);
+            try validIdPrefix(given[0]);
+            return .{ .close = given[0] };
+        },
+        .select => {
+            const given = try positionals(cursor, json, buffer[0..1], null, null);
+            try validIdPrefix(given[0]);
+            return .{ .select = given[0] };
+        },
+        .rename => {
+            const given = try positionals(cursor, json, &buffer, null, null);
+            try validIdPrefix(given[0]);
+            try validName(given[1]);
+            return .{ .rename = .{ .window = given[0], .title = given[1] } };
+        },
+    }
+}
+
+fn parseOp(comptime Op: type, cursor: *Cursor, json: *bool) ParseError!Op {
+    while (cursor.next()) |token| {
+        if (std.mem.eql(u8, token, "--json")) {
+            json.* = true;
+        } else if (std.mem.startsWith(u8, token, "-")) {
+            return error.UnknownOption;
+        } else return std.meta.stringToEnum(Op, token) orelse error.UnknownCommand;
+    }
+    return error.MissingArgument;
+}
+
+/// Fill `buffer` with the positionals of one op. `--pane` stands in for the
+/// first of them. An option whose destination is null doesn't belong to the op.
+fn positionals(
+    cursor: *Cursor,
+    json: *bool,
+    buffer: [][]const u8,
+    pane: ?*?[]const u8,
+    window: ?*?[]const u8,
+) ParseError![]const []const u8 {
+    var len: usize = 0;
+    var wanted = buffer.len;
+    while (cursor.next()) |token| {
+        if (std.mem.eql(u8, token, "--json")) {
+            json.* = true;
+        } else if (pane != null and std.mem.eql(u8, token, "--pane")) {
+            if (pane.?.* != null) return error.InvalidValue;
+            pane.?.* = try cursor.value();
+            wanted -= 1;
+        } else if (window != null and std.mem.eql(u8, token, "--window")) {
+            if (window.?.* != null) return error.InvalidValue;
+            window.?.* = try cursor.value();
+        } else if (std.mem.startsWith(u8, token, "-")) {
+            return error.UnknownOption;
+        } else if (len < buffer.len) {
+            buffer[len] = token;
+            len += 1;
+        } else return error.UnexpectedArgument;
+    }
+    // `--pane` may come last, so the number is only known here.
+    if (len < wanted) return error.MissingArgument;
+    if (len > wanted) return error.UnexpectedArgument;
+    return buffer[0..len];
+}
+
+const TabArguments = struct {
+    target: TabTarget,
+    /// The positionals after the tab's own ID.
+    rest: []const []const u8,
+};
+
+fn tabArguments(cursor: *Cursor, json: *bool, buffer: [][]const u8, window: ?*?[]const u8) ParseError!TabArguments {
+    var pane: ?[]const u8 = null;
+    const given = try positionals(cursor, json, buffer, &pane, window);
+    if (pane) |id| {
+        try validIdPrefix(id);
+        return .{ .target = .{ .pane = id }, .rest = given };
+    }
+    try validIdPrefix(given[0]);
+    return .{ .target = .{ .tab = given[0] }, .rest = given[1..] };
+}
+
+fn commandValue(cursor: *Cursor) ParseError![]const u8 {
+    const text = try cursor.value();
+    if (text.len == 0) return error.InvalidValue;
+    try validText(text, run_max_command_bytes);
+    return text;
+}
+
+fn countValue(cursor: *Cursor) ParseError!u8 {
+    const count = try parseU8(try cursor.value());
+    if (count == 0 or count > pane_count_max) return error.InvalidValue;
+    return count;
+}
+
+/// Splits in one direction nest, and the daemon limits how deep. Checked here
+/// so that a line of panes doesn't stop halfway.
+fn validLine(splits: u8) ParseError!void {
+    if (splits > protocol.limits.split_depth_max) return error.InvalidValue;
+}
+
+fn directionValue(cursor: *Cursor) ParseError!Direction {
+    return Direction.fromText(try cursor.value()) orelse error.InvalidDirection;
+}
+
 const Cursor = struct {
     args: []const []const u8,
     index: usize,
@@ -616,6 +895,11 @@ fn parseU8(text: []const u8) ParseError!u8 {
 
 fn validText(text: []const u8, max: usize) ParseError!void {
     if (text.len > max or std.mem.indexOfScalar(u8, text, 0) != null) return error.InvalidValue;
+}
+
+fn validName(text: []const u8) ParseError!void {
+    if (text.len == 0) return error.InvalidValue;
+    try validText(text, protocol.limits.title_max);
 }
 
 fn parseU32(text: []const u8) ParseError!u32 {
@@ -827,4 +1111,314 @@ test "run needs explicit targets and a command after --" {
     try testing.expectError(error.InvalidValue, parseArgs(&.{ "davinci", "run", "--on", "a", "--jobs", "0", "--", "true" }));
     try testing.expectError(error.InvalidValue, parseArgs(&.{ "davinci", "run", "--on", "a", "--jobs", "65", "--", "true" }));
     try testing.expectError(error.UnknownOption, parseArgs(&.{ "davinci", "run", "--on", "a", "echo", "hi" }));
+}
+
+/// Parse `prefix` followed by `rest`, both without argv[0].
+fn parseLine(prefix: []const []const u8, rest: []const []const u8) ParseError!Parsed {
+    var args: [32][]const u8 = undefined;
+    args[0] = "davinci";
+    @memcpy(args[1..][0..prefix.len], prefix);
+    @memcpy(args[1 + prefix.len ..][0..rest.len], rest);
+    return parse(args[0 .. 1 + prefix.len + rest.len]);
+}
+
+fn printLine(prefix: []const []const u8, rest: []const []const u8) void {
+    std.debug.print("line:", .{});
+    for (prefix) |arg| std.debug.print(" '{s}'", .{arg[0..@min(arg.len, 40)]});
+    for (rest) |arg| std.debug.print(" '{s}'", .{arg[0..@min(arg.len, 40)]});
+    std.debug.print("\n", .{});
+}
+
+fn expectCommand(expected: Command, prefix: []const []const u8, rest: []const []const u8) !void {
+    errdefer printLine(prefix, rest);
+    const parsed = try parseLine(prefix, rest);
+    try testing.expectEqualDeep(expected, parsed.command);
+    try testing.expect(!parsed.json);
+}
+
+fn expectFailures(expected: ParseError, prefix: []const []const u8, lines: []const []const []const u8) !void {
+    for (lines) |line| {
+        errdefer printLine(prefix, line);
+        try testing.expectError(expected, parseLine(prefix, line));
+    }
+}
+
+test "new parses command, count and direction" {
+    try expectCommand(.{ .new = .{} }, &.{"new"}, &.{});
+    try expectCommand(
+        .{ .new = .{ .title = "work", .command = "make test", .count = 3, .direction = .down } },
+        &.{"new"},
+        &.{ "--command", "make test", "--count", "3", "--title", "work", "--direction", "down" },
+    );
+}
+
+test "split lays out several panes as a grid unless a direction is given" {
+    const Case = struct { []const []const u8, SplitOptions };
+    for ([_]Case{
+        .{ &.{"abc"}, .{ .pane = "abc" } },
+        .{ &.{ "abc", "--count", "1" }, .{ .pane = "abc", .count = 1 } },
+        .{ &.{ "abc", "--count", "3" }, .{ .pane = "abc", .count = 3, .grid = true } },
+        .{ &.{ "--count", "3", "abc", "right" }, .{ .pane = "abc", .count = 3 } },
+        .{ &.{ "abc", "--count", "3", "up" }, .{ .pane = "abc", .count = 3, .direction = .up } },
+        .{ &.{ "abc", "--count", "3", "--right" }, .{ .pane = "abc", .count = 3 } },
+        .{ &.{ "--down", "abc", "--count", "3" }, .{ .pane = "abc", .count = 3, .direction = .down } },
+        .{
+            &.{ "--cwd", "/tmp", "abc", "--command", "ls", "left" },
+            .{ .pane = "abc", .direction = .left, .cwd = "/tmp", .command = "ls" },
+        },
+    }) |case| try expectCommand(.{ .split = case[1] }, &.{"split"}, case[0]);
+    try expectFailures(error.UnknownOption, &.{ "split", "abc" }, &.{ &.{ "--direction", "up" }, &.{ "--title", "t" } });
+}
+
+test "tab and session parse every op" {
+    const Case = struct { []const []const u8, TabCommand };
+    const cases = [_]Case{
+        .{ &.{"list"}, .list },
+        .{ &.{"new"}, .{ .new = .{} } },
+        .{
+            &.{ "new", "--window", "a1", "--index", "2", "--title", "t", "--cwd", "/tmp", "--command", "ls", "--count", "4", "--direction", "up" },
+            .{ .new = .{ .window = "a1", .index = 2, .title = "t", .cwd = "/tmp", .command = "ls", .count = 4, .direction = .up } },
+        },
+        .{ &.{ "new", "--pane", "b2" }, .{ .new = .{ .pane = "b2" } } },
+        .{ &.{ "close", "a1" }, .{ .close = .{ .tab = "a1" } } },
+        .{ &.{ "close", "--pane", "b2" }, .{ .close = .{ .pane = "b2" } } },
+        .{ &.{ "select", "a1" }, .{ .select = .{ .tab = "a1" } } },
+        .{ &.{ "select", "--pane", "b2" }, .{ .select = .{ .pane = "b2" } } },
+        .{ &.{ "rename", "a1", "my tab" }, .{ .rename = .{ .target = .{ .tab = "a1" }, .name = "my tab" } } },
+        .{ &.{ "rename", "--pane", "b2", "n" }, .{ .rename = .{ .target = .{ .pane = "b2" }, .name = "n" } } },
+        .{ &.{ "rename", "n", "--pane", "b2" }, .{ .rename = .{ .target = .{ .pane = "b2" }, .name = "n" } } },
+        .{ &.{ "move", "a1", "0" }, .{ .move = .{ .target = .{ .tab = "a1" }, .index = 0 } } },
+        .{ &.{ "move", "--window", "c3", "a1", "5" }, .{ .move = .{ .target = .{ .tab = "a1" }, .index = 5, .window = "c3" } } },
+        .{ &.{ "move", "a1", "--window", "c3", "5" }, .{ .move = .{ .target = .{ .tab = "a1" }, .index = 5, .window = "c3" } } },
+        .{ &.{ "move", "a1", "5", "--window", "c3" }, .{ .move = .{ .target = .{ .tab = "a1" }, .index = 5, .window = "c3" } } },
+        .{ &.{ "move", "--pane", "b2", "5" }, .{ .move = .{ .target = .{ .pane = "b2" }, .index = 5 } } },
+        .{ &.{ "move", "--window", "c3", "5", "--pane", "b2" }, .{ .move = .{ .target = .{ .pane = "b2" }, .index = 5, .window = "c3" } } },
+    };
+    for ([_][]const u8{ "tab", "session" }) |name| {
+        for (cases) |case| try expectCommand(.{ .tab = case[1] }, &.{name}, case[0]);
+    }
+}
+
+test "window parses every op" {
+    const Case = struct { []const []const u8, WindowCommand };
+    for ([_]Case{
+        .{ &.{"list"}, .list },
+        .{ &.{"new"}, .new },
+        .{ &.{ "close", "a1" }, .{ .close = "a1" } },
+        .{ &.{ "select", "a1" }, .{ .select = "a1" } },
+        .{ &.{ "rename", "a1", "my window" }, .{ .rename = .{ .window = "a1", .title = "my window" } } },
+    }) |case| try expectCommand(.{ .window = case[1] }, &.{"window"}, case[0]);
+}
+
+test "json is accepted in every position" {
+    for ([_][]const []const u8{
+        &.{"new"},
+        &.{ "split", "a1", "up" },
+        &.{ "tab", "list" },
+        &.{ "tab", "new" },
+        &.{ "tab", "close", "a1" },
+        &.{ "tab", "select", "a1" },
+        &.{ "tab", "rename", "a1", "n" },
+        &.{ "session", "move", "a1", "2" },
+        &.{ "window", "list" },
+        &.{ "window", "new" },
+        &.{ "window", "close", "a1" },
+        &.{ "window", "select", "a1" },
+        &.{ "window", "rename", "a1", "n" },
+    }) |line| {
+        const plain = try parseLine(line, &.{});
+        for (0..line.len + 1) |at| {
+            var args: [8][]const u8 = undefined;
+            @memcpy(args[0..at], line[0..at]);
+            args[at] = "--json";
+            const parsed = try parseLine(args[0 .. at + 1], line[at..]);
+            try testing.expect(parsed.json);
+            try testing.expectEqualDeep(plain.command, parsed.command);
+        }
+    }
+}
+
+test "a remote host applies to tab and window" {
+    for ([_][]const u8{ "tab", "session", "window" }) |name| {
+        const parsed = try parseLine(&.{ "--on", "mac" }, &.{ name, "list" });
+        try testing.expectEqualStrings("mac", parsed.on.?);
+    }
+}
+
+test "new, split and tab new share the limits of count, command and cwd" {
+    const path: [protocol.limits.path_max + 1]u8 = @splat('p');
+    const text: [run_max_command_bytes + 1]u8 = @splat('c');
+    for ([_][]const []const u8{ &.{"new"}, &.{ "split", "a1" }, &.{ "tab", "new" } }) |prefix| {
+        for ([_][]const u8{ "1", "64" }) |count| _ = try parseLine(prefix, &.{ "--count", count });
+        _ = try parseLine(prefix, &.{ "--cwd", path[1..], "--command", text[1..] });
+        try expectFailures(error.InvalidValue, prefix, &.{
+            &.{ "--count", "0" },
+            &.{ "--count", "65" },
+            &.{ "--count", "256" },
+            &.{ "--count", "x" },
+            &.{ "--count", "-1" },
+            &.{ "--count", "" },
+            &.{ "--cwd", &path },
+            &.{ "--cwd", "a\x00b" },
+            &.{ "--command", &text },
+            &.{ "--command", "a\x00b" },
+            &.{ "--command", "" },
+        });
+        try expectFailures(error.MissingValue, prefix, &.{ &.{"--count"}, &.{"--cwd"}, &.{"--command"} });
+    }
+    for ([_][]const []const u8{ &.{"new"}, &.{ "tab", "new" } }) |prefix| {
+        try expectFailures(error.InvalidDirection, prefix, &.{ &.{ "--direction", "sideways" }, &.{ "--direction", "" } });
+        try expectFailures(error.MissingValue, prefix, &.{&.{"--direction"}});
+    }
+}
+
+test "a line of panes stops at the daemon's split depth" {
+    // `split` nests every new pane, the others start from one that is there.
+    try testing.expectEqual(32, protocol.limits.split_depth_max);
+    const Case = struct { prefix: []const []const u8, most: []const u8, over: []const u8 };
+    for ([_]Case{
+        .{ .prefix = &.{ "new", "--direction", "up", "--count" }, .most = "33", .over = "34" },
+        .{ .prefix = &.{ "tab", "new", "--direction", "up", "--count" }, .most = "33", .over = "34" },
+        .{ .prefix = &.{ "split", "a1", "right", "--count" }, .most = "32", .over = "33" },
+        .{ .prefix = &.{ "split", "a1", "--up", "--count" }, .most = "32", .over = "33" },
+    }) |case| {
+        _ = try parseLine(case.prefix, &.{case.most});
+        try expectFailures(error.InvalidValue, case.prefix, &.{&.{case.over}});
+    }
+}
+
+test "tab and window names are bounded text" {
+    const long: [protocol.limits.title_max + 1]u8 = @splat('n');
+    const title: []const []const u8 = &.{ "tab", "new", "--title" };
+    _ = try parseLine(title, &.{long[1..]});
+    _ = try parseLine(title, &.{""});
+    try expectFailures(error.InvalidValue, title, &.{ &.{&long}, &.{"a\x00b"} });
+    for ([_][]const []const u8{
+        &.{ "tab", "rename", "a1" },
+        &.{ "tab", "rename", "--pane", "b2" },
+        &.{ "window", "rename", "a1" },
+    }) |prefix| {
+        _ = try parseLine(prefix, &.{long[1..]});
+        try expectFailures(error.InvalidValue, prefix, &.{ &.{&long}, &.{"a\x00b"}, &.{""} });
+    }
+}
+
+test "tab usage failures" {
+    for ([_][]const u8{ "tab", "session" }) |name| {
+        try expectFailures(error.MissingArgument, &.{name}, &.{
+            &.{},
+            &.{"--json"},
+            &.{"close"},
+            &.{"select"},
+            &.{"rename"},
+            &.{ "rename", "a1" },
+            &.{ "rename", "--pane", "b2" },
+            &.{"move"},
+            &.{ "move", "a1" },
+            &.{ "move", "--pane", "b2" },
+        });
+        try expectFailures(error.UnexpectedArgument, &.{name}, &.{
+            &.{ "list", "x" },
+            &.{ "new", "x" },
+            &.{ "close", "a1", "x" },
+            &.{ "close", "a1", "--pane", "b2" },
+            &.{ "select", "a1", "x" },
+            &.{ "select", "--pane", "b2", "a1" },
+            &.{ "rename", "a1", "n", "x" },
+            &.{ "rename", "a1", "n", "--pane", "b2" },
+            &.{ "move", "a1", "1", "x" },
+            &.{ "move", "--pane", "b2", "a1", "1" },
+        });
+        try expectFailures(error.UnknownCommand, &.{name}, &.{ &.{"wat"}, &.{""} });
+        try expectFailures(error.InvalidId, &.{name}, &.{
+            &.{ "new", "--window", "zz" },
+            &.{ "new", "--pane", "zz" },
+            &.{ "close", "" },
+            &.{ "close", "--pane", "zz" },
+            &.{ "select", "zz" },
+            &.{ "select", "--pane", "zz" },
+            &.{ "rename", "zz", "n" },
+            &.{ "rename", "--pane", "zz", "n" },
+            &.{ "move", "zz", "1" },
+            &.{ "move", "--pane", "zz", "1" },
+            &.{ "move", "a1", "1", "--window", "zz" },
+        });
+        try expectFailures(error.InvalidValue, &.{name}, &.{
+            &.{ "new", "--window", "a1", "--pane", "b2" },
+            &.{ "new", "--window", "a1", "--window", "c3" },
+            &.{ "move", "a1", "1", "--window", "a1", "--window", "c3" },
+            &.{ "new", "--pane", "b2", "--pane", "b2" },
+            &.{ "close", "--pane", "b2", "--pane", "b2" },
+            &.{ "select", "--pane", "b2", "--pane", "b2" },
+            &.{ "rename", "--pane", "b2", "--pane", "b2", "n" },
+            &.{ "move", "--pane", "b2", "--pane", "b2", "1" },
+            &.{ "new", "--index", "x" },
+            &.{ "new", "--index", "4294967296" },
+            &.{ "move", "a1", "x" },
+            &.{ "move", "a1", "" },
+        });
+        try expectFailures(error.MissingValue, &.{name}, &.{
+            &.{ "new", "--window" },
+            &.{ "new", "--pane" },
+            &.{ "new", "--index" },
+            &.{ "new", "--title" },
+            &.{ "close", "--pane" },
+            &.{ "select", "--pane" },
+            &.{ "rename", "--pane" },
+            &.{ "move", "--pane" },
+            &.{ "move", "a1", "1", "--window" },
+        });
+    }
+}
+
+test "window usage failures" {
+    try expectFailures(error.MissingArgument, &.{"window"}, &.{
+        &.{},
+        &.{"--json"},
+        &.{"close"},
+        &.{"select"},
+        &.{"rename"},
+        &.{ "rename", "a1" },
+    });
+    try expectFailures(error.UnexpectedArgument, &.{"window"}, &.{
+        &.{ "list", "x" },
+        &.{ "new", "x" },
+        &.{ "close", "a1", "x" },
+        &.{ "select", "a1", "x" },
+        &.{ "rename", "a1", "n", "x" },
+    });
+    try expectFailures(error.UnknownCommand, &.{"window"}, &.{ &.{"wat"}, &.{"move"} });
+    try expectFailures(error.InvalidId, &.{"window"}, &.{
+        &.{ "close", "zz" },
+        &.{ "select", "000000000000000000000000000000001" },
+        &.{ "rename", "zz", "n" },
+    });
+}
+
+test "an option of another op is unknown" {
+    const Case = struct { line: []const []const u8, accepted: []const []const u8 = &.{} };
+    const options = [_][]const u8{ "--wat", "--pane", "--window", "--index", "--title", "--cwd", "--command", "--count", "--direction" };
+    for ([_]Case{
+        .{ .line = &.{"tab"} },
+        .{ .line = &.{"session"} },
+        .{ .line = &.{"window"} },
+        .{ .line = &.{ "tab", "list" } },
+        .{ .line = &.{ "tab", "new" }, .accepted = options[1..] },
+        .{ .line = &.{ "tab", "close", "a1" }, .accepted = &.{"--pane"} },
+        .{ .line = &.{ "tab", "select", "a1" }, .accepted = &.{"--pane"} },
+        .{ .line = &.{ "tab", "rename", "a1", "n" }, .accepted = &.{"--pane"} },
+        .{ .line = &.{ "tab", "move", "a1", "1" }, .accepted = &.{ "--pane", "--window" } },
+        .{ .line = &.{ "window", "list" } },
+        .{ .line = &.{ "window", "new" } },
+        .{ .line = &.{ "window", "close", "a1" } },
+        .{ .line = &.{ "window", "select", "a1" } },
+        .{ .line = &.{ "window", "rename", "a1", "n" } },
+    }) |case| {
+        for (options) |option| {
+            const accepted = for (case.accepted) |name| {
+                if (std.mem.eql(u8, name, option)) break true;
+            } else false;
+            if (!accepted) try expectFailures(error.UnknownOption, case.line, &.{&.{ option, "1" }});
+        }
+    }
 }
