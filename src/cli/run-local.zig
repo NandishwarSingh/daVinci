@@ -71,7 +71,7 @@ pub fn execute(
         .timeout_ms = timeout_ms,
     }) catch return error.OutOfMemory;
     defer allocator.free(wait_params);
-    const waited = try call(client, .@"pane.wait", wait_params);
+    const waited = try callWait(client, wait_params, timeout_ms);
     defer waited.deinit();
     switch (waited.outcome) {
         .result => {},
@@ -142,6 +142,19 @@ fn call(
     params: []const u8,
 ) connection.Error!protocol.control.Response {
     return client.call(method, params);
+}
+
+/// The daemon answers a wait no later than its deadline, so the client has to
+/// read for longer than that. Every other call keeps the client's own limit.
+fn callWait(
+    client: *connection.Client,
+    params: []const u8,
+    wait_ms: u32,
+) connection.Error!protocol.control.Response {
+    const normal = client.timeout_ms;
+    defer client.timeout_ms = normal;
+    client.timeout_ms = normal +| wait_ms;
+    return client.call(.@"pane.wait", params);
 }
 
 fn resultObject(response: protocol.control.Response) ?protocol.control.Object {
@@ -273,6 +286,12 @@ test "runs through the daemon, combines history and screen, and keeps the exit c
     try testing.expect(!outcome.timed_out);
     try testing.expect(outcome.diagnostic == null);
     try testing.expectEqual(@as(usize, 6), script.calls.items.len);
+
+    // Only the wait reads for longer than the client's own 1000 ms.
+    for (script.calls.items) |method| {
+        const expected: u64 = if (method == .@"pane.wait") 1500 else 1000;
+        try testing.expectEqual(expected, script.read_timeouts.get(method).?);
+    }
 }
 
 test "a wait timeout is exit 4 and does not read or close" {
@@ -299,6 +318,30 @@ test "a wait timeout is exit 4 and does not read or close" {
     try testing.expectEqualStrings("", outcome.output);
     try testing.expect(std.mem.indexOf(u8, outcome.diagnostic.?, "timed out") != null);
     try testing.expectEqual(@as(usize, 3), script.calls.items.len);
+}
+
+test "the longest wait can't overflow the client's limit, and a failed one restores it" {
+    const Fake = @import("test-server.zig");
+    var script: Fake.Script = .{ .steps = &.{
+        .{ .method = .@"pane.wait", .reply = .{ .failure = .{ .code = "not_found", .message = "gone" } } },
+    } };
+    defer script.deinit(testing.allocator);
+    var fake = Fake.Fake.init(testing.allocator, &script);
+    defer fake.deinit();
+    var client = connection.Client.init(testing.allocator, fake.stream(), std.math.maxInt(u64) - 1);
+    defer client.deinit();
+    try client.handshake();
+
+    const params = try scripting.waitParams(testing.allocator, "33333333333333333333333333333333", .{
+        .kind = .exit,
+        .timeout_ms = std.math.maxInt(u32),
+    });
+    defer testing.allocator.free(params);
+    const response = try callWait(&client, params, std.math.maxInt(u32));
+    defer response.deinit();
+    try testing.expect(response.outcome == .failure);
+    try testing.expectEqual(std.math.maxInt(u64), script.read_timeouts.get(.@"pane.wait").?);
+    try testing.expectEqual(std.math.maxInt(u64) - 1, client.timeout_ms);
 }
 
 test "a daemon failure becomes a diagnostic outcome" {

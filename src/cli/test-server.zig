@@ -21,6 +21,8 @@ pub const Script = struct {
     index: usize = 0,
     calls: std.ArrayList(protocol.control.Method) = .empty,
     attach_exit: u8 = 0,
+    /// How long the client was ready to read for each method's reply.
+    read_timeouts: std.EnumMap(protocol.control.Method, u64) = .{},
 
     pub fn deinit(self: *Script, allocator: std.mem.Allocator) void {
         self.calls.deinit(allocator);
@@ -77,8 +79,8 @@ pub const Fake = struct {
     }
 
     fn read(context: *anyopaque, buffer: []u8, timeout_ms: u64) connection.Error!usize {
-        _ = timeout_ms;
         const self: *Fake = @ptrCast(@alignCast(context));
+        if (self.script.calls.getLastOrNull()) |method| self.script.read_timeouts.put(method, timeout_ms);
         const available = self.outbound.items.len - self.out_position;
         if (available == 0) return error.Timeout;
         const count = @min(available, buffer.len);
