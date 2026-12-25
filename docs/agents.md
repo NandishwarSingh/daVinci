@@ -198,7 +198,9 @@ steps that add the MCP server and the skill to a harness:
 Every run also writes the skill to all three agent skill directories. Setup is
 idempotent and re-points a `davinci` entry when the CLI path changed; only that
 entry is replaced, every other entry in a config stays byte for byte, and the
-first change to a file leaves a `.bak` copy beside it.
+first change to a file leaves a `.bak` copy beside it. A config that is a
+symlink, such as one kept in a dotfiles folder, stays one, and its `.bak` goes
+beside the link.
 
 Settings › Agents has one toggle, "Set up agents automatically" (default on,
 `agents.autoSetup`), and keeps a Set Up button per harness. With the toggle on,

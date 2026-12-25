@@ -4,7 +4,8 @@
 //! The command is idempotent and re-points a daVinci entry whose CLI path
 //! changed. Only the daVinci-owned entry in each harness config is replaced;
 //! every other byte of the file stays as it was. The first change to a file
-//! leaves a `<file>.bak` copy beside it.
+//! leaves a `<file>.bak` copy beside it. A config that is a symlink stays one:
+//! the file it leads to is written, and the copy goes beside the link.
 
 const std = @import("std");
 const agents = @import("agents.zig");
@@ -185,8 +186,13 @@ fn ensureParent(io: std.Io, path: []const u8) !void {
     }
 }
 
-fn writeFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, bytes: []const u8) !void {
-    try ensureParent(io, path);
+fn writeFile(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    bytes: []const u8,
+    permissions: std.Io.File.Permissions,
+) !void {
     temp_serial += 1;
     const temporary = try std.fmt.allocPrint(allocator, "{s}.davinci-tmp-{d}-{d}", .{ path, std.c.getpid(), temp_serial });
     defer allocator.free(temporary);
@@ -194,10 +200,12 @@ fn writeFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, bytes: 
     defer if (!renamed) std.Io.Dir.deleteFileAbsolute(io, temporary) catch {};
     const file = try std.Io.Dir.createFileAbsolute(io, temporary, .{
         .truncate = true,
-        .permissions = std.Io.File.Permissions.fromMode(0o600),
+        .permissions = permissions,
     });
     var closed = false;
     defer if (!closed) file.close(io);
+    // The umask can take bits off the mode a file is created with.
+    try file.setPermissions(io, permissions);
     var buffer: [4096]u8 = undefined;
     var writer = file.writerStreaming(io, &buffer);
     try writer.interface.writeAll(bytes);
@@ -206,6 +214,35 @@ fn writeFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, bytes: 
     closed = true;
     try std.Io.Dir.renameAbsolute(temporary, path, io);
     renamed = true;
+}
+
+/// As many links as macOS itself follows in one path (MAXSYMLINKS).
+const max_links = 32;
+const private_file: std.Io.File.Permissions = .fromMode(0o600);
+
+/// The file `path` leads to. Renaming over a symlink replaces the link itself,
+/// so a config linked from a dotfiles folder has to be written at its target.
+/// The target may not exist yet. Caller owns the result.
+fn followLinks(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
+    var current = try allocator.dupe(u8, path);
+    errdefer allocator.free(current);
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    for (0..max_links + 1) |_| {
+        const length = std.Io.Dir.readLinkAbsolute(io, current, &buffer) catch |failure| switch (failure) {
+            error.NotLink, error.FileNotFound => return current,
+            else => return failure,
+        };
+        const link = buffer[0..length];
+        // Joined, not resolved: only the filesystem knows where `..` leads
+        // when the folder is a link too.
+        const next = if (std.fs.path.isAbsolute(link))
+            try allocator.dupe(u8, link)
+        else
+            try std.fs.path.join(allocator, &.{ std.fs.path.dirname(current) orelse "/", link });
+        allocator.free(current);
+        current = next;
+    }
+    return error.SymLinkLoop;
 }
 
 /// Leaves a `<path>.bak` copy the first time the file changes. An existing
@@ -217,7 +254,7 @@ fn backupOnce(allocator: std.mem.Allocator, options: Options, path: []const u8, 
         allocator.free(existing);
         return;
     }
-    try writeFile(allocator, options.io, backup, original);
+    try writeFile(allocator, options.io, backup, original, private_file);
 }
 
 fn copySkill(allocator: std.mem.Allocator, options: Options, dest_dir: []const u8, text: []const u8) bool {
@@ -236,7 +273,10 @@ fn copySkill(allocator: std.mem.Allocator, options: Options, dest_dir: []const u
         return true;
     }
     if (existing) |bytes| backupOnce(allocator, options, dest, bytes) catch return false;
-    writeFile(allocator, options.io, dest, text) catch return false;
+    // daVinci owns the whole skill file, so a link here is replaced. Following
+    // it could overwrite the source in someone's checkout of this repository.
+    ensureParent(options.io, dest) catch return false;
+    writeFile(allocator, options.io, dest, text, private_file) catch return false;
     options.out.print("wrote {s}\n", .{dest}) catch {};
     return true;
 }
@@ -266,12 +306,31 @@ fn commitConfig(
             return exit_error;
         };
     }
-    writeFile(allocator, options.io, path, next) catch {
-        options.err.print("davinci: could not write {s}\n", .{path}) catch {};
+    const target = followLinks(allocator, options.io, path) catch {
+        options.err.print("davinci: could not follow the link {s}\n", .{path}) catch {};
+        return exit_error;
+    };
+    defer allocator.free(target);
+    writeConfig(allocator, options.io, path, target, next) catch {
+        options.err.print("davinci: could not write {s}\n", .{target}) catch {};
         return exit_error;
     };
     options.out.print("wrote {s}\n", .{path}) catch {};
     return exit_ok;
+}
+
+/// Writes the config at `path` to `target`, the file it leads to. Only the
+/// folder of `path` is created: a link into a missing dotfiles folder fails,
+/// because creating that folder would get in the way of cloning it.
+fn writeConfig(allocator: std.mem.Allocator, io: std.Io, path: []const u8, target: []const u8, bytes: []const u8) !void {
+    try ensureParent(io, path);
+    const permissions = if (std.Io.Dir.cwd().statFile(io, target, .{})) |stat|
+        stat.permissions
+    else |failure| switch (failure) {
+        error.FileNotFound => private_file,
+        else => return failure,
+    };
+    try writeFile(allocator, io, target, bytes, permissions);
 }
 
 fn jsonString(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
@@ -1123,6 +1182,160 @@ test "setup replaces a changed skill and keeps the old one in a backup" {
     const backup = (try readOptional(testing.allocator, backup_path)).?;
     defer testing.allocator.free(backup);
     try testing.expect(std.mem.indexOf(u8, backup, "description: test skill") != null);
+}
+
+fn expectFile(dir: std.Io.Dir, path: []const u8, expected: []const u8) !void {
+    const bytes = try dir.readFileAlloc(testing.io, path, testing.allocator, .limited(64 * 1024));
+    defer testing.allocator.free(bytes);
+    try testing.expectEqualStrings(expected, bytes);
+}
+
+fn expectLink(dir: std.Io.Dir, path: []const u8, expected: []const u8) !void {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const length = try dir.readLink(testing.io, path, &buffer);
+    try testing.expectEqualStrings(expected, buffer[0..length]);
+}
+
+test "setup writes through a linked config and keeps the link" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = try TestEnv.init(testing.allocator, &tmp);
+    defer env.deinit(testing.allocator);
+    try writeTestSkill(&env);
+    var apply = env.options("/opt/davinci");
+    apply.apply = true;
+
+    const io = testing.io;
+    const claude_original = "{\"theme\":\"dark\"}";
+    const codex_original = "model = \"x\"\n";
+    try tmp.dir.createDirPath(io, "dotfiles/shared");
+    try tmp.dir.createDirPath(io, "dotfiles/codex");
+    try tmp.dir.createDirPath(io, ".config/opencode");
+    try tmp.dir.writeFile(io, .{ .sub_path = "dotfiles/shared/claude.json", .data = claude_original });
+    try tmp.dir.writeFile(io, .{ .sub_path = "dotfiles/shared/codex.toml", .data = codex_original });
+    try tmp.dir.setFilePermissions(io, "dotfiles/shared/codex.toml", .fromMode(0o664), .{});
+    // A link to a link.
+    try tmp.dir.symLink(io, "shared/claude.json", "dotfiles/claude.json", .{});
+    try tmp.dir.symLink(io, "dotfiles/claude.json", ".claude.json", .{});
+    // `..` in a linked folder starts from where the folder really is.
+    try tmp.dir.symLink(io, "dotfiles/codex", ".codex", .{});
+    try tmp.dir.symLink(io, "../shared/codex.toml", "dotfiles/codex/config.toml", .{});
+    // An absolute link to a file that doesn't exist yet.
+    const opencode_target = try joinHome(testing.allocator, env.home, &.{ "dotfiles", "opencode.json" });
+    defer testing.allocator.free(opencode_target);
+    try tmp.dir.symLink(io, opencode_target, ".config/opencode/opencode.json", .{});
+
+    for ([_][]const u8{ "claude", "codex", "opencode" }) |harness| {
+        try testing.expectEqual(exit_ok, runWith(testing.allocator, &.{ harness, "--apply" }, apply));
+    }
+
+    try expectLink(tmp.dir, ".claude.json", "dotfiles/claude.json");
+    try expectLink(tmp.dir, "dotfiles/claude.json", "shared/claude.json");
+    try expectLink(tmp.dir, ".codex/config.toml", "../shared/codex.toml");
+    try expectLink(tmp.dir, ".config/opencode/opencode.json", opencode_target);
+    for ([_][]const u8{ "dotfiles/shared/claude.json", "dotfiles/shared/codex.toml", "dotfiles/opencode.json" }) |path| {
+        const bytes = try tmp.dir.readFileAlloc(io, path, testing.allocator, .limited(64 * 1024));
+        defer testing.allocator.free(bytes);
+        try testing.expect(std.mem.indexOf(u8, bytes, "/opt/davinci") != null);
+    }
+    const stat = try tmp.dir.statFile(io, "dotfiles/shared/codex.toml", .{});
+    try testing.expectEqual(@as(std.posix.mode_t, 0o664), stat.permissions.toMode() & 0o777);
+    // The backup sits beside the link and holds the original.
+    try expectFile(tmp.dir, ".claude.json.bak", claude_original);
+    try expectFile(tmp.dir, ".codex/config.toml.bak", codex_original);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "dotfiles/shared/claude.json.bak", .{}));
+}
+
+test "setup leaves a link it can't write through alone" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = try TestEnv.init(testing.allocator, &tmp);
+    defer env.deinit(testing.allocator);
+    try writeTestSkill(&env);
+    var apply = env.options("/opt/davinci");
+    apply.apply = true;
+    const io = testing.io;
+
+    // Into a dotfiles folder that isn't there yet: it must not be created.
+    try tmp.dir.symLink(io, "dotfiles/claude.json", ".claude.json", .{});
+    try testing.expectEqual(exit_error, runWith(testing.allocator, &.{ "claude", "--apply" }, apply));
+    try expectLink(tmp.dir, ".claude.json", "dotfiles/claude.json");
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "dotfiles", .{}));
+    try testing.expect(std.mem.indexOf(u8, env.err.written(), "dotfiles/claude.json") != null);
+
+    // Into a folder that can't be written, as Nix does with its store.
+    try tmp.dir.createDirPath(io, "store");
+    try tmp.dir.createDirPath(io, ".codex");
+    try tmp.dir.writeFile(io, .{ .sub_path = "store/config.toml", .data = "model = \"x\"\n" });
+    try tmp.dir.symLink(io, "../store/config.toml", ".codex/config.toml", .{});
+    try tmp.dir.setFilePermissions(io, "store", .fromMode(0o500), .{});
+    defer tmp.dir.setFilePermissions(io, "store", .fromMode(0o700), .{}) catch {};
+    try testing.expectEqual(exit_error, runWith(testing.allocator, &.{ "codex", "--apply" }, apply));
+    try expectLink(tmp.dir, ".codex/config.toml", "../store/config.toml");
+    try expectFile(tmp.dir, "store/config.toml", "model = \"x\"\n");
+}
+
+test "setup replaces a linked skill file and leaves its source alone" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = try TestEnv.init(testing.allocator, &tmp);
+    defer env.deinit(testing.allocator);
+    try writeTestSkill(&env);
+    var apply = env.options("/opt/davinci");
+    apply.apply = true;
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, ".claude/skills/davinci");
+    try tmp.dir.writeFile(io, .{ .sub_path = "checkout.md", .data = "mine\n" });
+    try tmp.dir.symLink(io, "../../../checkout.md", ".claude/skills/davinci/SKILL.md", .{});
+
+    try testing.expectEqual(exit_ok, runWith(testing.allocator, &.{ "claude", "--apply" }, apply));
+    try expectFile(tmp.dir, "checkout.md", "mine\n");
+    try expectFile(tmp.dir, ".claude/skills/davinci/SKILL.md", "---\nname: davinci\ndescription: test skill\n---\n");
+}
+
+test "followLinks follows as many links as macOS and stops at a loop" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmpDirPath(testing.allocator, &tmp);
+    defer testing.allocator.free(home);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "0", .data = "" });
+    for (1..max_links + 1) |index| {
+        var names: [2][8]u8 = undefined;
+        const target = try std.fmt.bufPrint(&names[0], "{d}", .{index - 1});
+        const link = try std.fmt.bufPrint(&names[1], "{d}", .{index});
+        try tmp.dir.symLink(testing.io, target, link, .{});
+    }
+    const last = try std.fmt.allocPrint(testing.allocator, "{s}/{d}", .{ home, max_links });
+    defer testing.allocator.free(last);
+    const end = try joinHome(testing.allocator, home, &.{"0"});
+    defer testing.allocator.free(end);
+    const found = try followLinks(testing.allocator, testing.io, last);
+    defer testing.allocator.free(found);
+    try testing.expectEqualStrings(end, found);
+    // The system opens the same chain, so the limit isn't stricter than it.
+    try std.Io.Dir.accessAbsolute(testing.io, last, .{});
+
+    try tmp.dir.symLink(testing.io, "b", "a", .{});
+    try tmp.dir.symLink(testing.io, "a", "b", .{});
+    const loop = try joinHome(testing.allocator, home, &.{"a"});
+    defer testing.allocator.free(loop);
+    try testing.expectError(error.SymLinkLoop, followLinks(testing.allocator, testing.io, loop));
+}
+
+fn followAndFree(allocator: std.mem.Allocator, path: []const u8) !void {
+    allocator.free(try followLinks(allocator, testing.io, path));
+}
+
+test "followLinks frees everything when an allocation fails" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmpDirPath(testing.allocator, &tmp);
+    defer testing.allocator.free(home);
+    try tmp.dir.symLink(testing.io, "b", "a", .{});
+    try tmp.dir.symLink(testing.io, "c", "b", .{});
+    const path = try joinHome(testing.allocator, home, &.{"a"});
+    defer testing.allocator.free(path);
+    try testing.checkAllAllocationFailures(testing.allocator, followAndFree, .{path});
 }
 
 test "setup rejects a config that is not a JSON object and touches nothing" {
