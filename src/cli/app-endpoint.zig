@@ -484,6 +484,8 @@ pub const FakeApp = struct {
     out_position: usize = 0,
     decoder: protocol.Decoder,
     hello_payload: ?[]u8 = null,
+    /// How long the client was ready to wait for the last reply.
+    read_timeout_ms: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, steps: []const Step) FakeApp {
         return .{
@@ -515,8 +517,8 @@ pub const FakeApp = struct {
     }
 
     fn read(context: *anyopaque, buffer: []u8, timeout_ms: u64) connection.Error!usize {
-        _ = timeout_ms;
         const self: *FakeApp = @ptrCast(@alignCast(context));
+        self.read_timeout_ms = timeout_ms;
         const available = self.outbound.items.len - self.out_position;
         if (available == 0) return error.Timeout;
         const count = @min(available, buffer.len);

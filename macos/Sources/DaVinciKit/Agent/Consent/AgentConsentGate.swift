@@ -225,6 +225,21 @@ public final class AgentConsentGate {
         }
     }
 
+    /// Copying files between this Mac and another machine reaches further than
+    /// typing in the pane, so the person confirms every call.
+    public func requireCopyConsent(
+        _ copy: String,
+        pane: String,
+        context: AgentCallContext
+    ) async -> AgentError? {
+        let label = Self.agentLabel(context)
+        let result = await ask(
+            Prompt(agent: label, message: "Allow \(label) to \(copy)?", pane: pane),
+            context: context
+        )
+        return result == .allowed ? nil : refuse(result, reason: "needs_person")
+    }
+
     /// Reading pane text or an image sends it to the model provider, so it
     /// needs one grant per pane per session.
     public func requireContentGrant(

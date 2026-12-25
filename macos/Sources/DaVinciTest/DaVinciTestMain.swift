@@ -166,6 +166,7 @@ struct DaVinciTestMain {
         WorktreeReviewChecks.run(check)
         SetupChecks.run(check)
         ConsentChecks.run(check)
+        FileCallChecks.run(check)
         AgentParityChecks.run(check)
         AgentExtrasChecks.run(check)
         GeneralServerDeveloperChecks.run(check)

@@ -36,6 +36,7 @@ final class TemporaryDaemon: @unchecked Sendable {
     private var attachedPanes: Set<String> = []
     private var attachSizesByPane: [String: [(cols: Int, rows: Int, cellWidth: Int, cellHeight: Int)]] = [:]
     private var focusCalls = 0
+    private var paneInfoReply: String?
 
     init() throws {
         let name = "davinci-app-test-\(getpid())-\(UInt32.random(in: 1...UInt32.max)).sock"
@@ -70,6 +71,14 @@ final class TemporaryDaemon: @unchecked Sendable {
         running = false
         close(listenFD)
         unlink(path)
+    }
+
+    /// The `pane.info` result for every pane. Without one the daemon answers
+    /// `unsupported`.
+    func setPaneInfo(_ reply: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        paneInfoReply = reply
     }
 
     var windowCount: Int {
@@ -221,6 +230,10 @@ final class TemporaryDaemon: @unchecked Sendable {
             return ("{\"stream_id\":\(stream),\"epoch\":\(stream)}", nil)
         case "pane.detach":
             return ("{}", nil)
+        case "pane.info":
+            lock.lock()
+            defer { lock.unlock() }
+            return (paneInfoReply, paneInfoReply == nil ? "unsupported" : nil)
         default:
             return (nil, "unsupported")
         }

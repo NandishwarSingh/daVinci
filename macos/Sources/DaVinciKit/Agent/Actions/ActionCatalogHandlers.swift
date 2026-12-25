@@ -10,6 +10,7 @@ enum ActionCatalogHandlers {
         router.register(AppStateHandler())
         AgentPaneTabHandlers.register(into: router)
         AgentMachineHandlers.register(into: router)
+        AgentFileHandlers.register(into: router)
     }
 }
 

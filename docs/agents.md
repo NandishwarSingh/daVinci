@@ -90,6 +90,7 @@ These are specified in the [protocol](protocol.md#app-endpoint), which changed f
 | `events.subscribe` `{kinds}` | app | UI and action events, so agents don't poll |
 | `app.sync` `{}` | app | reload the app's mirror after a direct daemon change |
 | `pane.focus`, `pane.resize`, `pane.zoom`, `pane.equalize`, `pane.swap`, `pane.move` | app | pane focus, split ratio, zoom, equalise, swap and move in the live layout |
+| `pane.drop` | app | drop files on a pane ([Files](#files)) |
 | `session.select`, `session.rename`, `tab.close` | app | select, rename or close a tab (a session) |
 | `window.new`, `window.close`, `window.rename`, `window.select` | app | window lifecycle and the selected session's title |
 | `machine.list`, `machine.add`, `machine.remove`, `machine.connect`, `machine.disconnect`, `machine.open` | app | SSH machines: saved hosts, connections, and panes or windows on a machine |
@@ -126,7 +127,7 @@ It offers a small set of tools rather than one per action, because a long tool l
 | `davinci_actions` | `{group?, query?}` | lists actions with their parameters schema and whether each can run now |
 | `davinci_do` | `{action, pane?, params?}` | runs an action exactly as its menu item does |
 | `davinci_settings` | `{op: schema\|get\|set\|undo, key?, value?}` | settings as data; person-only keys are refused |
-| `davinci_pane` | `{op: new\|split\|close\|focus\|resize\|swap\|move\|zoom\|equalize\|rename\|undo, pane?, direction?, ratio?, amount?, count?, cwd?, command?, title?, name?, other?, beside?, zoomed?, host?, machine?}` | the pane model; `count` creates many panes in one call with a tiled layout; `command` runs in each new pane; `host` or `machine` targets a remote daemon |
+| `davinci_pane` | `{op: new\|split\|close\|focus\|resize\|swap\|move\|zoom\|equalize\|rename\|undo\|drop, pane?, direction?, ratio?, amount?, count?, cwd?, command?, title?, name?, other?, beside?, zoomed?, host?, machine?, files?, directory?, overwrite?}` | the pane model; `count` creates many panes in one call with a tiled layout; `command` runs in each new pane; `host` or `machine` targets a remote daemon; `drop` drops [files](#files) |
 | `davinci_tab` | `{op: new\|close\|rename\|select\|move\|list, tab_id?, pane?, window_id?, index?, title?, name?, cwd?, command?, count?, direction?, host?, machine?}` | tabs and sessions: create, close, rename, select, move, list |
 | `davinci_window` | `{op: new\|close\|rename\|select\|list, window_id?, title?, name?}` | windows: create, close, rename, select, list |
 | `davinci_machine` | `{op: list\|add\|remove\|connect\|disconnect\|open, host?, machine_id?, address?, user?, port?, identity?, kind?, count?, direction?, cwd?, command?, title?, pane?}` | SSH machines: list, add or remove a saved host, connect, disconnect, open a pane or window |
@@ -147,6 +148,17 @@ Every tool description starts with `daVinci:` and names the plain words for its 
 The server's `instructions` are the skill's quick rules ([Skill](#skill)), so every MCP client learns how to behave on connect.
 
 The tool descriptions and enums (action IDs, config keys, directions) are generated at start-up from the build's registries, so the schema always matches the app. "Next to me" works because the agent's own pane is in `DAVINCI_PANE`.
+
+### Files
+
+`pane.drop {pane, files, directory?, overwrite?}` is the agent's file drop. On a pane of this Mac it pastes the quoted paths, as a drop from the Finder does. On a remote pane it uploads the files over SFTP into `directory`, or the pane's own directory when none is given, and then pastes the remote paths, so a remote pane never gets a path on this Mac.
+
+- A local drop needs the pane's input grant. A copy to another machine reads files on this Mac, which typing in the pane doesn't, so the person confirms each one. The question names every path, the machine and the folder, with links on this Mac followed.
+- It uses the planner in [remote](remote.md#files), so names, symbolic links and staging follow the same rules. A name that is already there answers `exists` and changes nothing until the call is repeated with `overwrite: true`. Without it the server also refuses to replace a file that the listing missed.
+- One call takes up to 10 paths, and copies up to 2,000 files and folders and 10 GB. Symbolic links are refused.
+- Focus doesn't move.
+- Stop ends a running copy with `cancelled`, and ten minutes ends it with `timeout`. Once copying has started, the message says how many files were done; those stay.
+- SFTP uses the person's SSH configuration and can't ask for a password.
 
 ### Agents that run agents
 
@@ -220,9 +232,9 @@ Every call has an effect class. The gate is applied where calls arrive: in the a
 | `read` of pane text or images | `pane.read`, `pane.image`, `ui.find` on a pane the agent didn't start | the person allows it once per session, because the text leaves the pane |
 | `view` | focus, zoom, scroll, find, font size, open Settings | free |
 | `change` | new, split, rename, move, open, `config.set` | free and undoable; a setting change keeps its previous value for undo |
-| `input` | `pane.send` | free into panes the agent created in this session; any other pane needs one approval per pane per session, because typing runs programs |
+| `input` | `pane.send`, `pane.drop` | free into panes the agent created in this session; any other pane needs one approval per pane per session, because typing runs programs |
 | `destructive` | close a pane whose program isn't a shell at its prompt | allowed with the normal 30-second undo, and the toast names the agent |
-| needs a person | Stop Everything (`server.stop`), quit, connect to or open a pane on a remote machine, change what history is saved | always confirmed by a click or ⌘Return. Saving or removing a host entry is an undoable change |
+| needs a person | Stop Everything (`server.stop`), quit, connect to or open a pane on a remote machine, copy files to one, change what history is saved | always confirmed by a click or ⌘Return. Saving or removing a host entry is an undoable change |
 
 - **Visible.** While an agent acts, the window shows which agent it is and what it's doing, highlights the pane it targets, and offers Stop. Stop cancels pending calls and the agent's current turn.
 - **Recorded, without content.** A bounded local log keeps the action, its target IDs, the result and timings. It never holds terminal text, typed input, environment values or tokens (rule 9).

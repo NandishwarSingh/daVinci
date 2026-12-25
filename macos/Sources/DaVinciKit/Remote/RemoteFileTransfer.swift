@@ -8,6 +8,7 @@ public enum RemoteFilePlanError: Error, Equatable, Sendable {
     case symbolicLink(String)
     case notAFile(String)
     case cannotRead(String)
+    case tooManyItems
     case sameName(String)
 }
 
@@ -52,6 +53,8 @@ public struct RemoteTransferPlan: Equatable, Sendable {
     public let directories: [String]
     public let items: [RemoteTransferItem]
     public let overwrite: Bool
+    /// The names an upload gives the dropped items, in the order they came.
+    public let roots: [String]
 
     public init(
         direction: RemoteTransferDirection,
@@ -60,7 +63,8 @@ public struct RemoteTransferPlan: Equatable, Sendable {
         localFolder: URL? = nil,
         directories: [String] = [],
         items: [RemoteTransferItem],
-        overwrite: Bool
+        overwrite: Bool,
+        roots: [String] = []
     ) {
         self.direction = direction
         self.machine = machine
@@ -69,6 +73,7 @@ public struct RemoteTransferPlan: Equatable, Sendable {
         self.directories = directories
         self.items = items
         self.overwrite = overwrite
+        self.roots = roots
     }
 
     public var totalFiles: Int { items.count }
@@ -136,6 +141,7 @@ public struct RemoteUploadPlanner {
         remoteDirectory: String,
         existingRemoteNames: Set<String> = [],
         overwrite: Bool = false,
+        maximumEntries: Int = RemoteFolderListingParser.maximumEntries,
         fileManager: FileManager = .default
     ) throws -> RemoteTransferPlan {
         let directory = try RemoteFilePath.normalizedDirectory(remoteDirectory)
@@ -158,9 +164,13 @@ public struct RemoteUploadPlanner {
             let entries = try enumerate(
                 url: url,
                 relativePath: name,
+                maximumEntries: maximumEntries,
                 fileManager: fileManager
             )
             roots.append((name, entries))
+            guard roots.reduce(0, { $0 + $1.entries.count }) <= maximumEntries else {
+                throw RemoteFilePlanError.tooManyItems
+            }
         }
 
         guard collisions.isEmpty else {
@@ -209,7 +219,8 @@ public struct RemoteUploadPlanner {
             remoteDirectory: directory,
             directories: directories,
             items: items,
-            overwrite: overwrite
+            overwrite: overwrite,
+            roots: roots.map(\.name)
         )
     }
 
@@ -229,6 +240,7 @@ public struct RemoteUploadPlanner {
     private func enumerate(
         url: URL,
         relativePath: String,
+        maximumEntries: Int,
         fileManager: FileManager
     ) throws -> [LocalEntry] {
         let attributes: [FileAttributeKey: Any]
@@ -269,8 +281,12 @@ public struct RemoteUploadPlanner {
                 result.append(contentsOf: try enumerate(
                     url: child,
                     relativePath: relativePath + "/" + childName,
+                    maximumEntries: maximumEntries,
                     fileManager: fileManager
                 ))
+                guard result.count <= maximumEntries else {
+                    throw RemoteFilePlanError.tooManyItems
+                }
             }
             return result
         case .typeRegular:

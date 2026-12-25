@@ -287,12 +287,16 @@ public final class RemoteFolderLister {
 public final class ProcessRemoteSFTPLauncher: RemoteSFTPLaunching {
     public static let maximumOutputBytes = 4 * 1_024 * 1_024
 
-    private let options: [String]
+    let options: [String]
     private let environment: [String: String]
 
+    /// `port` is the machine's SSH port, or nil to leave it to the SSH config.
     /// The time limits end a client whose server stopped answering.
-    public convenience init() {
-        self.init(options: ["-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15"])
+    public convenience init(port: UInt16? = nil) {
+        self.init(
+            options: ["-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15"]
+                + (port.map { ["-P", String($0)] } ?? [])
+        )
     }
 
     /// `sftp` prints a name outside the locale's characters as octal escapes,
