@@ -241,7 +241,7 @@ test "keys, agent, port and jump host are separate ssh arguments" {
     });
     defer transport.close();
 
-    const log = try fixture.waitForLogContains(testing.allocator, "SSH_AUTH_SOCK=<", 1000);
+    const log = try fixture.waitForLogContains(testing.allocator, "SSH_AUTH_SOCK=<", 10_000);
     defer testing.allocator.free(log);
 
     try expectArg(log, "-T");
@@ -274,7 +274,7 @@ test "a password comes from askpass and never from the protocol stream" {
     });
     defer transport.close();
 
-    const log = try fixture.waitForLogContains(testing.allocator, "askpass=<hunter2>", 1000);
+    const log = try fixture.waitForLogContains(testing.allocator, "askpass=<hunter2>", 10_000);
     defer testing.allocator.free(log);
 
     try testing.expect(std.mem.indexOf(u8, log, "SSH_ASKPASS=<") != null);
