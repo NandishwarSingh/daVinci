@@ -71,19 +71,30 @@ public protocol OpenHereHost: AnyObject {
     func openExternal(_ url: URL) -> Bool
 }
 
+/// Which web URLs `OpenHereCoordinator` keeps inside a browser pane.
+public enum OpenHereLinkPolicy: String, CaseIterable, Sendable {
+    /// Only loopback origins (`localhost`, `127.0.0.0/8`, `[::1]`) stay in the app.
+    case loopback
+    /// Any valid `http` or `https` URL opens in a browser pane.
+    case all
+}
+
 /// Routes a Command-click or `davinci open` request.
 ///
-/// A loopback web URL stays in the app: the coordinator reuses a browser pane
-/// already on the same origin, otherwise asks the host to open one beside the
-/// terminal. Every other target goes to the operating system. When the
-/// workspace cannot place a loopback page, the default browser is the
-/// fallback, so one click never silently does nothing.
+/// With the default `loopback` policy, only loopback web URLs stay in the app;
+/// with `all`, every valid `http` or `https` URL does. In either case the
+/// coordinator reuses a browser pane already on the same origin, otherwise asks
+/// the host to open one beside the terminal. Files and non-web schemes always go
+/// to the operating system. When the workspace cannot place a web page, the
+/// default browser is the fallback, so one click never silently does nothing.
 @MainActor
 public final class OpenHereCoordinator {
     public let host: any OpenHereHost
+    public var policy: OpenHereLinkPolicy
 
-    public init(host: any OpenHereHost) {
+    public init(host: any OpenHereHost, policy: OpenHereLinkPolicy = .loopback) {
         self.host = host
+        self.policy = policy
     }
 
     @discardableResult
@@ -93,7 +104,10 @@ public final class OpenHereCoordinator {
 
     @discardableResult
     public func open(_ target: OpenHereTarget, from terminal: UUID?) -> OpenHereOutcome {
-        guard target.isWebURL, let origin = BrowserOrigin(url: target.url), origin.isLoopback else {
+        guard target.isWebURL,
+              let origin = BrowserOrigin(url: target.url),
+              policy == .all || origin.isLoopback
+        else {
             return external(target.url)
         }
 

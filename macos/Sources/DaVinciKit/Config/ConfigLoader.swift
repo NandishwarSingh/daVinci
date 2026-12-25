@@ -103,6 +103,10 @@ public enum ConfigLoader {
     # Space between pane cards: "comfortable" (default) or "compact".
     # pane.spacing = "comfortable"
 
+    # Which web links open in a daVinci browser pane: "loopback" (default)
+    # keeps only local dev servers; "all" opens any valid http or https link.
+    # browser.openLinks = "loopback"
+
     # How far an inactive pane recedes, from 0 through 0.6 (default 0.2).
     # Zero keeps the unfocused pane at full brightness.
     # pane.dimAmount = 0.2

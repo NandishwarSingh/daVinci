@@ -805,6 +805,17 @@ public enum ConfigSchema {
             )
         }
 
+        rows.append(
+            enumEntry(
+                "browser.openLinks",
+                defaults.browserOpenLinks.rawValue,
+                BrowserOpenLinks.allCases.map(\.rawValue),
+                "Which web links open in a browser pane: loopback or all."
+            ) { $0.browserOpenLinks.rawValue } apply: { config, value in
+                if let mode = BrowserOpenLinks(rawValue: value) { config.browserOpenLinks = mode }
+            }
+        )
+
         // Agent commands: the three defaults, plus any custom agents in the
         // parsed file through `values(for:)`.
         for name in defaults.agentCommands.keys.sorted() {

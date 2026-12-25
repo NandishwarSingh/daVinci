@@ -7,6 +7,7 @@ public enum OpenHereChecks {
     public static func run(_ check: (String, Bool) -> Void) {
         originChecks(check)
         routingChecks(check)
+        allLinksChecks(check)
         failureChecks(check)
     }
 
@@ -153,6 +154,79 @@ public enum OpenHereChecks {
             lookalikeResult == .openedBeside(terminal: terminal, pane: lookalike)
         )
         check("open here: a lookalike host creates a pane", lookalikeHost.created.count == 1)
+    }
+
+    private static func allLinksChecks(_ check: (String, Bool) -> Void) {
+        let terminal = UUID()
+        let firstPane = UUID()
+        let docsURL = URL(string: "https://example.com/docs")!
+        let otherPathURL = URL(string: "https://example.com/guide")!
+        let otherOriginURL = URL(string: "https://other.example.com/")!
+
+        let host = FakeOpenHereHost(nextPane: firstPane)
+        let coordinator = OpenHereCoordinator(host: host, policy: .all)
+
+        let opened = coordinator.open(docsURL, from: terminal)
+        check(
+            "open here all: remote web link opens beside the terminal",
+            opened == .openedBeside(terminal: terminal, pane: firstPane)
+        )
+        check("open here all: remote web link stays out of the system browser", host.external.isEmpty)
+
+        let reused = coordinator.open(otherPathURL, from: terminal)
+        check("open here all: same remote origin reuses the pane", reused == .reused(pane: firstPane))
+        check("open here all: reuse creates no second pane", host.created.count == 1)
+
+        let secondPane = UUID()
+        host.nextPane = secondPane
+        let other = coordinator.open(otherOriginURL, from: terminal)
+        check(
+            "open here all: a different remote origin opens beside",
+            other == .openedBeside(terminal: terminal, pane: secondPane)
+        )
+
+        let mail = URL(string: "mailto:team@example.com")!
+        check(
+            "open here all: mail still goes to the default application",
+            coordinator.open(mail, from: terminal) == .openedExternal(mail)
+        )
+        let ftp = URL(string: "ftp://example.com/archive")!
+        check(
+            "open here all: non-web scheme still goes to the default application",
+            coordinator.open(ftp, from: terminal) == .openedExternal(ftp)
+        )
+        let file = URL(fileURLWithPath: "/tmp/notes.md")
+        check(
+            "open here all: a file still uses its default application",
+            coordinator.open(.file(file), from: terminal) == .openedExternal(file)
+        )
+
+        let livePane = UUID()
+        let liveHost = FakeOpenHereHost(nextPane: livePane)
+        let liveCoordinator = OpenHereCoordinator(host: liveHost)
+        check(
+            "open here all: default policy keeps remote links external",
+            liveCoordinator.open(docsURL, from: terminal) == .openedExternal(docsURL)
+        )
+        liveCoordinator.policy = .all
+        let afterToggle = liveCoordinator.open(docsURL, from: terminal)
+        check(
+            "open here all: switching policy to all takes effect live",
+            afterToggle == .openedBeside(terminal: terminal, pane: livePane)
+        )
+
+        let refusing = FakeOpenHereHost(nextPane: nil)
+        check(
+            "open here all: a refused remote pane falls back to the default browser",
+            OpenHereCoordinator(host: refusing, policy: .all).open(docsURL, from: terminal)
+                == .openedExternal(docsURL)
+        )
+        let nothing = FakeOpenHereHost(nextPane: nil)
+        nothing.refuseExternal = true
+        check(
+            "open here all: two refusals are a rejection",
+            OpenHereCoordinator(host: nothing, policy: .all).open(docsURL, from: terminal) == .rejected
+        )
     }
 
     private static func failureChecks(_ check: (String, Bool) -> Void) {

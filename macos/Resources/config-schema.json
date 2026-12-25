@@ -448,6 +448,18 @@
       "type" : "string"
     },
     {
+      "default" : "loopback",
+      "description" : "Which web links open in a browser pane: loopback or all.",
+      "key" : "browser.openLinks",
+      "live" : true,
+      "personOnly" : false,
+      "type" : "enum",
+      "values" : [
+        "loopback",
+        "all"
+      ]
+    },
+    {
       "default" : "claude {task}",
       "description" : "Command line for an agent; {task} is shell-quoted.",
       "key" : "agents.claude.command",
