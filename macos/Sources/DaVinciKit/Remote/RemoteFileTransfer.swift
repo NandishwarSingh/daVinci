@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum RemoteFilePlanError: Error, Equatable, Sendable {
@@ -7,6 +8,7 @@ public enum RemoteFilePlanError: Error, Equatable, Sendable {
     case symbolicLink(String)
     case notAFile(String)
     case cannotRead(String)
+    case sameName(String)
 }
 
 public enum RemoteTransferDirection: Equatable, Sendable {
@@ -70,7 +72,13 @@ public struct RemoteTransferPlan: Equatable, Sendable {
     }
 
     public var totalFiles: Int { items.count }
-    public var totalBytes: Int64 { items.reduce(0) { $0 + $1.byteSize } }
+    public var totalBytes: Int64 { items.reduce(0) { Self.sum($0, $1.byteSize) } }
+
+    /// A server states the sizes, so their sum must not be able to trap.
+    static func sum(_ first: Int64, _ second: Int64) -> Int64 {
+        let (sum, overflow) = first.addingReportingOverflow(second)
+        return overflow ? .max : sum
+    }
 }
 
 public struct RemoteTransferProgress: Equatable, Sendable {
@@ -140,7 +148,7 @@ public struct RemoteUploadPlanner {
 
         for url in localItems {
             guard url.isFileURL else { throw RemoteFilePlanError.notAFile(url.lastPathComponent) }
-            guard let rawName = RemoteFilePath.safeName(url.lastPathComponent) else {
+            guard let rawName = Self.remoteName(url) else {
                 throw RemoteFilePlanError.notAFile(url.lastPathComponent)
             }
             let name = uniqueName(rawName, used: &usedTopLevel)
@@ -205,6 +213,12 @@ public struct RemoteUploadPlanner {
         )
     }
 
+    /// A file URL spells `é` as two characters. Linux keeps names as bytes, so
+    /// that would be a different file from the one typed or already there.
+    private static func remoteName(_ url: URL) -> String? {
+        RemoteFilePath.safeName(url.lastPathComponent.precomposedStringWithCanonicalMapping)
+    }
+
     private struct LocalEntry {
         let relativePath: String
         let url: URL
@@ -249,7 +263,7 @@ public struct RemoteUploadPlanner {
                 throw RemoteFilePlanError.cannotRead(relativePath)
             }
             for child in children.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-                guard let childName = RemoteFilePath.safeName(child.lastPathComponent) else {
+                guard let childName = Self.remoteName(child) else {
                     throw RemoteFilePlanError.notAFile(child.lastPathComponent)
                 }
                 result.append(contentsOf: try enumerate(
@@ -389,6 +403,14 @@ public struct RemoteDownloadPlanner {
                     localStagingURL: stagingURL
                 )
             )
+        }
+
+        // A Mac disk takes `a` and `A` for one name, so one would replace the
+        // other here, or two folders would become one.
+        var taken: Set<String> = []
+        for path in directoryPaths.sorted() + items.map(\.relativePath)
+        where !taken.insert(path.lowercased()).inserted {
+            throw RemoteFilePlanError.sameName(path)
         }
 
         guard collisions.isEmpty else {
@@ -564,7 +586,8 @@ public final class RemoteFileTransferSession {
                 batch = try RemoteSFTPBatch.upload(
                     localURL: item.localURL,
                     remoteStagingPath: staging,
-                    remoteFinalPath: item.remotePath
+                    remoteFinalPath: item.remotePath,
+                    overwrite: plan.overwrite
                 )
             case .download:
                 guard let staging = item.localStagingURL else {
@@ -626,7 +649,7 @@ public final class RemoteFileTransferSession {
         let item = plan.items[fileIndex]
         fileIndex += 1
         progress.completedFiles += 1
-        progress.completedBytes += item.byteSize
+        progress.completedBytes = RemoteTransferPlan.sum(progress.completedBytes, item.byteSize)
         progress.currentPath = fileIndex < plan.items.count
             ? plan.items[fileIndex].relativePath
             : nil
@@ -674,14 +697,15 @@ public final class RemoteFileTransferSession {
                 folder: root,
                 relativeComponents: components
             )
-            if FileManager.default.fileExists(atPath: item.localURL.path) {
-                guard plan.overwrite else { return false }
-                try FileManager.default.removeItem(at: item.localURL)
-            }
             try FileManager.default.createDirectory(
                 at: item.localURL.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
+            // `rename` swaps a file in one step and refuses a folder;
+            // `moveItem` refuses anything that is there.
+            if plan.overwrite {
+                return rename(staging.path, item.localURL.path) == 0
+            }
             try FileManager.default.moveItem(at: staging, to: item.localURL)
             return true
         } catch {

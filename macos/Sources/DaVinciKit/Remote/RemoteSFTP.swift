@@ -40,11 +40,13 @@ public protocol RemoteSFTPLaunching: AnyObject {
 public enum RemoteSFTPBatch {
     public static func directoryListing(_ directory: String) throws -> String {
         let quoted = try quote(directory)
-        return "@cd \(quoted)\n@ls -l\n"
+        return "@cd \(quoted)\n@ls -la\n"
     }
 
+    /// The `cd` fails when the directory is neither new nor already there.
     public static func makeDirectory(_ path: String) throws -> String {
-        "-@mkdir \(try quote(path))\n"
+        let quoted = try quote(path)
+        return "-@mkdir \(quoted)\n@cd \(quoted)\n"
     }
 
     public static func download(remotePath: String, localURL: URL) throws -> String {
@@ -53,16 +55,19 @@ public enum RemoteSFTPBatch {
 
     /// Upload to a staging name, then rename only after the put succeeds. The
     /// batch aborts on a failed put, so an interrupted transfer never creates
-    /// the final remote name.
+    /// the final remote name. A plain `rename` replaces a file that is there;
+    /// with `-l` the server refuses, whatever a listing showed before.
     public static func upload(
         localURL: URL,
         remoteStagingPath: String,
-        remoteFinalPath: String
+        remoteFinalPath: String,
+        overwrite: Bool = false
     ) throws -> String {
         let local = try quote(localURL.path)
         let staging = try quote(remoteStagingPath)
         let final = try quote(remoteFinalPath)
-        return "@put \(local) \(staging)\n@rename \(staging) \(final)\n"
+        let rename = overwrite ? "@rename" : "@rename -l"
+        return "@put \(local) \(staging)\n\(rename) \(staging) \(final)\n"
     }
 
     public static func removeFile(_ path: String) throws -> String {
@@ -133,7 +138,8 @@ public enum RemoteFolderListingParser {
         var seen: Set<String> = []
         let limit = max(0, maximumEntries)
 
-        for rawLine in output.split(whereSeparator: \.isNewline) {
+        // Only `\n` ends a line: a name can hold other line separators.
+        for rawLine in output.unicodeScalars.split(separator: "\n") {
             if entries.count >= limit { break }
             let line = String(rawLine)
             guard !line.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
@@ -145,15 +151,17 @@ public enum RemoteFolderListingParser {
         return RemoteFolderListing(directory: directory, entries: entries)
     }
 
+    /// The mode, link count, owner and group, then the size, month, day and
+    /// time, then the name. An owner or group can have spaces in it, so the
+    /// size is the first number with a month after it.
     private static func parseLine(_ line: String) -> RemoteDirectoryEntry? {
-        let fields = line.split(
-            separator: " ",
-            maxSplits: 8,
-            omittingEmptySubsequences: true
-        )
-        guard fields.count == 9 else { return nil }
-        let mode = String(fields[0])
-        guard let first = mode.first else { return nil }
+        let fields = line.split(separator: " ", omittingEmptySubsequences: true)
+        guard fields.count >= 9, let first = fields[0].first,
+              let sizeIndex = (4...(fields.count - 5)).first(where: {
+                  Int64(fields[$0]) != nil && fields[$0 + 1].count == 3
+                      && fields[$0 + 1].allSatisfy(\.isLetter)
+              })
+        else { return nil }
         let kind: RemoteEntryKind
         switch first {
         case "-": kind = .file
@@ -161,8 +169,9 @@ public enum RemoteFolderListingParser {
         case "l": kind = .symlink
         default: kind = .other
         }
-        let size = Int64(fields[4])
-        guard let name = RemoteFilePath.safeName(String(fields[8])) else {
+        let size = Int64(fields[sizeIndex])
+        let rest = line[fields[sizeIndex + 3].endIndex...].dropFirst()
+        guard let name = RemoteFilePath.safeName(String(rest)) else {
             return nil
         }
         return RemoteDirectoryEntry(name: name, kind: kind, byteSize: size)
@@ -257,9 +266,17 @@ public final class RemoteFolderLister {
             return
         }
         let text = String(decoding: output, as: UTF8.self)
-        completion(.success(
-            RemoteFolderListingParser.parse(text, directory: directory)
-        ))
+        let maximum = RemoteFolderListingParser.maximumEntries
+        let listing = RemoteFolderListingParser.parse(
+            text,
+            directory: directory,
+            maximumEntries: maximum + 1
+        )
+        guard listing.entries.count <= maximum else {
+            completion(.failure(.tooManyEntries))
+            return
+        }
+        completion(.success(listing))
     }
 }
 
@@ -270,7 +287,26 @@ public final class RemoteFolderLister {
 public final class ProcessRemoteSFTPLauncher: RemoteSFTPLaunching {
     public static let maximumOutputBytes = 4 * 1_024 * 1_024
 
-    public init() {}
+    private let options: [String]
+    private let environment: [String: String]
+
+    /// The time limits end a client whose server stopped answering.
+    public convenience init() {
+        self.init(options: ["-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15"])
+    }
+
+    /// `sftp` prints a name outside the locale's characters as octal escapes,
+    /// which the listing parser drops as unsafe. An app started from the Finder
+    /// has no locale, so the client always gets UTF-8.
+    init(
+        options: [String],
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) {
+        self.options = options
+        self.environment = environment
+            .filter { $0.key != "LC_ALL" }
+            .merging(["LC_CTYPE": "UTF-8"]) { _, utf8 in utf8 }
+    }
 
     public func launch(_ command: RemoteSFTPCommand) throws -> any RemoteSFTPProcess {
         let directory = FileManager.default.temporaryDirectory
@@ -297,7 +333,8 @@ public final class ProcessRemoteSFTPLauncher: RemoteSFTPLaunching {
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/sftp")
-        process.arguments = ["-q", "-b", batchURL.path, "--", command.machine.value]
+        process.arguments = ["-q", "-b", batchURL.path] + options + ["--", command.machine.value]
+        process.environment = environment
         process.standardInput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
 
