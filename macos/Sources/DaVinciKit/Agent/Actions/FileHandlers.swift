@@ -5,6 +5,7 @@ enum AgentFileHandlers {
     @MainActor
     static func register(into router: AgentRouter) {
         router.register(PaneDropHandler())
+        router.register(PaneDownloadHandler())
     }
 }
 
@@ -18,8 +19,10 @@ enum AgentFileAccess {
     /// than this could not finish in time.
     nonisolated static let maximumEntries = 2_000
 
-    /// How much one call may copy.
+    /// How much one call may copy. A download also leaves `reservedBytes` free,
+    /// so a machine can't fill this Mac's disk.
     static var maximumBytes: Int64 = 10_000_000_000
+    static var reservedBytes: Int64 = 1_000_000_000
 
     /// How long one call may copy files. `davinci mcp` waits a little longer,
     /// so the agent always gets the app's answer.
@@ -27,6 +30,12 @@ enum AgentFileAccess {
 
     /// How long a stopped client may take to exit before the agent is answered.
     static var grace: Duration = .seconds(5)
+
+    /// Nil when the disk doesn't say; `maximumBytes` still holds then.
+    nonisolated static func freeBytes(on folder: URL) -> Int64? {
+        let values = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityKey])
+        return values?.volumeAvailableCapacity.map { Int64($0) }
+    }
 
     /// The machine a session's panes run on, or nil for this Mac. Checks
     /// replace this and `launcher` to use a local SFTP server.
@@ -165,7 +174,39 @@ private struct PaneDropHandler: AgentHandler {
     }
 }
 
-/// One call's copy to one machine, with the planners and sessions in
+/// `pane.download {pane, paths, folder, overwrite?}` copies files and folders
+/// from the machine a remote pane runs on into a folder on this Mac. Nothing
+/// it fetches is opened, and `skipped` counts what it left out.
+@MainActor
+private struct PaneDownloadHandler: AgentHandler {
+    let method = "pane.download"
+    let effect: AgentEffect = .needsPerson
+
+    func handle(_ params: JSONValue, _ context: AgentCallContext) async throws -> JSONValue {
+        let object = try AgentPaneTabAccess.object(params)
+        let paths = try AgentFileAccess.paths(object["paths"], name: "paths")
+        let folder = try AgentFileAccess.path(object["folder"], name: "folder")
+        let overwrite = try AgentFileAccess.overwrite(object["overwrite"])
+        let target = try AgentPaneTabAccess.paneTarget(object["pane"])
+        guard let host = AgentFileAccess.remoteHost(target.session) else {
+            throw AgentError(code: "invalid_params", message: "the pane is on this Mac")
+        }
+        let transfer = try AgentFileTransfer(host: host, pane: target.paneID, context: context)
+        let (plan, names, skipped) = try await transfer.download(
+            paths,
+            into: folder,
+            overwrite: overwrite
+        )
+        let root = plan.localFolder?.path ?? folder
+        return transfer.result(
+            plan,
+            paths: names.map { RemoteUploadPlanner.join(directory: root, relative: $0) },
+            extra: ["skipped": .number(Double(skipped))]
+        )
+    }
+}
+
+/// One call's copy to or from one machine, with the planners and sessions in
 /// `Remote/`. Every step ends when the person presses Stop or time runs out.
 @MainActor
 private struct AgentFileTransfer {
@@ -238,6 +279,77 @@ private struct AgentFileTransfer {
         return plan
     }
 
+    func download(
+        _ paths: [String],
+        into path: String,
+        overwrite: Bool
+    ) async throws -> (plan: RemoteTransferPlan, names: [String], skipped: Int) {
+        let (directory, wanted) = try split(paths)
+        let folder = try await reading {
+            URL(fileURLWithPath: AgentFileAccess.real(path), isDirectory: true)
+        }
+        try await ask(
+            "download \(AgentFileAccess.shown(paths)) from \(host) into "
+                + "\(AgentFileAccess.shown([folder.path])) on this Mac"
+                + (overwrite ? ", replacing files there" : "")
+        )
+        let listing = try await list(directory)
+        var names: [String] = []
+        var entries: [RemoteDownloadEntry] = []
+        var skipped = 0
+        for name in wanted {
+            guard let entry = listing.entries.first(where: { $0.name == name }) else {
+                throw AgentError(code: "not_found", message: "no readable \(name) in \(directory) on \(host)")
+            }
+            names.append(entry.name)
+            switch entry.kind {
+            case .file:
+                entries.append(RemoteDownloadEntry(
+                    relativePath: entry.name,
+                    byteSize: entry.byteSize ?? 0,
+                    isDirectory: false
+                ))
+            case .directory:
+                entries.append(RemoteDownloadEntry(relativePath: entry.name, isDirectory: true))
+                let found = try await walk(
+                    RemoteUploadPlanner.join(directory: directory, relative: entry.name),
+                    room: AgentFileAccess.maximumEntries - entries.count
+                )
+                skipped += found.skipped
+                entries += found.entries.map {
+                    RemoteDownloadEntry(
+                        relativePath: "\(entry.name)/\($0.relativePath)",
+                        byteSize: $0.byteSize,
+                        isDirectory: $0.isDirectory
+                    )
+                }
+            case .symlink, .other:
+                throw AgentError(code: "invalid_params", message: "\(name) is not a regular file or folder")
+            }
+        }
+        let machine = machine
+        let (planned, roots) = (entries, names)
+        let plan = try await reading {
+            // The planner looks at files. A folder that is there would be
+            // merged into, and an upload doesn't do that either.
+            let there = roots.filter {
+                FileManager.default.fileExists(atPath: folder.appendingPathComponent($0).path)
+            }
+            guard overwrite || there.isEmpty else {
+                throw RemoteFilePlanError.destinationExists(there.sorted())
+            }
+            return try RemoteDownloadPlanner().plan(
+                entries: planned,
+                machine: machine,
+                remoteDirectory: directory,
+                into: folder,
+                overwrite: overwrite
+            )
+        }
+        try await copy(plan)
+        return (plan, names, skipped)
+    }
+
     func result(
         _ plan: RemoteTransferPlan,
         paths: [String],
@@ -253,6 +365,27 @@ private struct AgentFileTransfer {
         return .object(result.merging(extra) { first, _ in first })
     }
 
+    /// The folder every path is in, and the names inside it. One folder per
+    /// call keeps two files with the same name from meeting in one download.
+    private func split(_ paths: [String]) throws -> (directory: String, names: [String]) {
+        var directories: Set<String> = []
+        var names: [String] = []
+        for path in paths {
+            guard let clean = try? RemoteFilePath.normalizedDirectory(path),
+                  let slash = clean.lastIndex(of: "/"),
+                  let name = RemoteFilePath.safeName(String(clean[clean.index(after: slash)...]))
+            else {
+                throw AgentError(code: "invalid_params", message: "\(path) can't name a remote file")
+            }
+            directories.insert(slash == clean.startIndex ? "/" : String(clean[..<slash]))
+            if !names.contains(name) { names.append(name) }
+        }
+        guard let directory = directories.first, directories.count == 1 else {
+            throw AgentError(code: "invalid_params", message: "paths must all be in one folder on the machine")
+        }
+        return (directory, names)
+    }
+
     private func list(_ directory: String) async throws -> RemoteFolderListing {
         let lister = RemoteFolderLister(launcher: launcher)
         return try await step(cancel: lister.cancel) { done in
@@ -260,15 +393,33 @@ private struct AgentFileTransfer {
         }
     }
 
+    private func walk(
+        _ directory: String,
+        room: Int
+    ) async throws -> (entries: [RemoteDownloadEntry], skipped: Int) {
+        let walker = RemoteFolderWalker(
+            lister: RemoteFolderLister(launcher: launcher),
+            maximumEntries: room
+        )
+        let entries = try await step(cancel: walker.cancel) { done in
+            walker.walk(machine: machine, directory: directory, completion: done)
+        }
+        return (entries, walker.skipped)
+    }
+
     private func copy(_ plan: RemoteTransferPlan) async throws {
-        let limit = AgentFileAccess.maximumBytes
+        var limit = AgentFileAccess.maximumBytes
+        if let folder = plan.localFolder {
+            let free = try await reading { AgentFileAccess.freeBytes(on: folder) }
+            if let free { limit = min(limit, max(0, free - AgentFileAccess.reservedBytes)) }
+        }
         guard plan.totalBytes <= limit else {
             throw AgentError(
                 code: "limit_exceeded",
-                message: "too large: \(plan.totalBytes) bytes, and one call can copy \(limit)"
+                message: "too large: \(plan.totalBytes) bytes, and one call can copy \(limit) now"
             )
         }
-        let session = RemoteFileTransferSession(plan: plan, launcher: launcher)
+        let session = RemoteFileTransferSession(plan: plan, launcher: launcher, maximumBytes: limit)
         do {
             _ = try await step(cancel: session.cancel, start: session.start)
         } catch let error as AgentError {
@@ -344,6 +495,8 @@ private struct AgentFileTransfer {
                 code: "exists",
                 message: "already there: \(shown)\(more). Pass overwrite to replace."
             )
+        case RemoteFilePlanError.unsafeLocalFolder:
+            return AgentError(code: "not_found", message: "folder must be a folder on this Mac")
         case RemoteFilePlanError.symbolicLink(let name):
             return AgentError(code: "invalid_params", message: "\(name) is a symbolic link")
         case RemoteFilePlanError.cannotRead(let name):
@@ -363,6 +516,8 @@ private struct AgentFileTransfer {
             )
         case is RemoteFilePlanError, is RemoteFilePathError, RemoteFolderListFailure.unsafeDirectory:
             return AgentError(code: "invalid_params", message: "a path is not safe to copy")
+        case RemoteTransferFailure.tooLarge:
+            return AgentError(code: "limit_exceeded", message: "\(host) sent more than one call can copy now.")
         case is RemoteFolderListFailure:
             return AgentError(
                 code: "error",

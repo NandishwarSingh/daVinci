@@ -1010,15 +1010,20 @@ fn toolPaneOp(state: *Call, op: []const u8) ![]u8 {
         defer state.env.allocator.free(params);
         return state.appCall("session.rename", params);
     }
-    if (std.mem.eql(u8, op, "drop")) {
+    if (std.mem.eql(u8, op, "drop") or std.mem.eql(u8, op, "download")) {
+        const is_drop = std.mem.eql(u8, op, "drop");
         var map: std.json.ObjectMap = .empty;
         defer map.deinit(state.env.allocator);
         // The app resolves the pane: the local daemon doesn't know remote panes.
         const pane = state.stringArg("pane") orelse "";
-        if (pane.len == 0) return state.fail("invalid_params", "davinci_pane drop needs a pane");
+        if (pane.len == 0) return state.fail("invalid_params", "davinci_pane drop and download need a pane");
         try map.put(state.env.allocator, "pane", .{ .string = pane });
         // The app checks these, so the rules for paths are in one place.
-        for ([_][]const u8{ "files", "directory", "overwrite" }) |name| {
+        const fields: []const []const u8 = if (is_drop)
+            &.{ "files", "directory", "overwrite" }
+        else
+            &.{ "paths", "folder", "overwrite" };
+        for (fields) |name| {
             if (state.valueArg(name)) |value| try map.put(state.env.allocator, name, value);
         }
         const params = try std.json.Stringify.valueAlloc(state.env.allocator, std.json.Value{ .object = map }, .{});
@@ -1027,9 +1032,9 @@ fn toolPaneOp(state: *Call, op: []const u8) ![]u8 {
         defer if (state.env.app) |app| {
             app.timeout_ms = app_endpoint.default_timeout_ms;
         };
-        return state.appCall("pane.drop", params);
+        return state.appCall(if (is_drop) "pane.drop" else "pane.download", params);
     }
-    return state.fail("invalid_params", "op must be new, split, close, focus, resize, swap, move, zoom, equalize, rename, undo or drop");
+    return state.fail("invalid_params", "op must be new, split, close, focus, resize, swap, move, zoom, equalize, rename, undo, drop or download");
 }
 
 fn toolSend(state: *Call) ![]u8 {
@@ -1887,7 +1892,7 @@ const source_values = [_][]const u8{ "screen", "history" };
 const wait_kind_values = [_][]const u8{ "prompt", "text", "exit", "quiet" };
 const settings_op_values = [_][]const u8{ "schema", "get", "set", "undo" };
 const pane_op_values = [_][]const u8{
-    "new", "split", "close", "focus", "resize", "swap", "move", "zoom", "equalize", "rename", "undo", "drop",
+    "new", "split", "close", "focus", "resize", "swap", "move", "zoom", "equalize", "rename", "undo", "drop", "download",
 };
 const tab_op_values = [_][]const u8{ "new", "close", "rename", "select", "move", "list" };
 const window_op_values = [_][]const u8{ "new", "close", "rename", "select", "list" };
@@ -1975,7 +1980,7 @@ pub fn writeToolsList(allocator: std.mem.Allocator, writer: *std.Io.Writer, cata
     {
         var props = Props.init(a);
         try props.add("op", try enumValue(a, "Operation", &pane_op_values), true);
-        try props.add("pane", try typeValue(a, "string", "Target pane ID or prefix (default: your own pane; drop needs the full ID)"), false);
+        try props.add("pane", try typeValue(a, "string", "Target pane ID or prefix (default: your own pane; drop and download need the full ID)"), false);
         try props.add("direction", try enumValue(a, "Split direction", &direction_values), false);
         try props.add("ratio", try typeValue(a, "number", "Split ratio from 0.05 through 0.95"), false);
         try props.add("amount", try typeValue(a, "number", "Resize step, default 0.05"), false);
@@ -1990,11 +1995,13 @@ pub fn writeToolsList(allocator: std.mem.Allocator, writer: *std.Io.Writer, cata
         try props.add("host", try typeValue(a, "string", "SSH host of a machine, for new or split"), false);
         try props.add("machine", try typeValue(a, "string", "SSH host or machine, same as host"), false);
         try props.add("files", try stringArrayValue(a, "Absolute paths of local files to drop, at most 10"), false);
+        try props.add("paths", try stringArrayValue(a, "Absolute paths on the pane's machine to download, at most 10"), false);
+        try props.add("folder", try typeValue(a, "string", "Absolute path of the local folder to download into"), false);
         try props.add("directory", try typeValue(a, "string", "Absolute path on the remote machine to upload into, for drop"), false);
-        try props.add("overwrite", try typeValue(a, "boolean", "Replace files that already exist, for drop"), false);
+        try props.add("overwrite", try typeValue(a, "boolean", "Replace files that already exist, for drop or download"), false);
         try list.append(a, .{
             .name = "davinci_pane",
-            .description = "daVinci: create, split, close, focus, resize, swap, move, zoom, equalize or rename panes; drop local files on a pane (upload to a remote machine)",
+            .description = "daVinci: create, split, close, focus, resize, swap, move, zoom, equalize or rename panes; drop local files on a pane (upload to a remote machine) or download files from its machine",
             .schema = try props.finish(),
         });
     }
@@ -2338,10 +2345,12 @@ test "tab, window and machine tools route to the app endpoint" {
     try testing.expectEqualStrings("session.rename", fake.calls.items[11]);
 }
 
-test "pane drop reaches the app endpoint" {
+test "pane drop and download reach the app endpoint" {
     const steps = [_]app_endpoint.FakeApp.Step{
         .{ .method = "pane.drop", .reply = .{ .result = "{\"dropped\":2}" } },
         .{ .method = "pane.drop", .reply = .{ .result = "{\"dropped\":1}" } },
+        .{ .method = "pane.download", .reply = .{ .result = "{\"downloaded\":1}" } },
+        .{ .method = "pane.download", .reply = .{ .result = "{\"downloaded\":2}" } },
     };
     var fake = app_endpoint.FakeApp.init(testing.allocator, &steps);
     defer fake.deinit();
@@ -2350,26 +2359,28 @@ test "pane drop reaches the app endpoint" {
     const env: Env = .{ .allocator = testing.allocator, .io = testing.io, .app = &conn };
 
     // The whole params object is compared, so an optional field that wasn't given can't slip in.
-    const calls = [_][]const u8{
-        "\"pane\":\"m:1\",\"files\":[\"/a\",\"/b c\"],\"directory\":\"/srv\",\"overwrite\":true}",
-        "\"pane\":\"m:1\",\"files\":[\"/a\"]}",
+    const calls = [_]struct { op: []const u8, fields: []const u8 }{
+        .{ .op = "drop", .fields = "\"pane\":\"m:1\",\"files\":[\"/a\",\"/b c\"],\"directory\":\"/srv\",\"overwrite\":true}" },
+        .{ .op = "drop", .fields = "\"pane\":\"m:1\",\"files\":[\"/a\"]}" },
+        .{ .op = "download", .fields = "\"pane\":\"m:1\",\"paths\":[\"/a\"],\"folder\":\"/tmp\"}" },
+        .{ .op = "download", .fields = "\"pane\":\"m:1\",\"paths\":[\"/a\",\"/b\"],\"folder\":\"/tmp\",\"overwrite\":false}" },
     };
-    for (calls, steps, 0..) |fields, step, index| {
-        const arguments = try std.fmt.allocPrint(testing.allocator, "{{\"op\":\"drop\",{s}", .{fields});
+    for (calls, steps, 0..) |entry, step, index| {
+        const arguments = try std.fmt.allocPrint(testing.allocator, "{{\"op\":\"{s}\",{s}", .{ entry.op, entry.fields });
         defer testing.allocator.free(arguments);
         const result = call(env, "davinci_pane", arguments);
         defer testing.allocator.free(result.json);
         try testing.expect(!result.is_error);
         try testing.expectEqualStrings(step.reply.result, result.json);
         try testing.expectEqualStrings(step.method, fake.calls.items[index]);
-        try testing.expectEqualStrings(fields, fake.params.items[index][1..]);
+        try testing.expectEqualStrings(entry.fields, fake.params.items[index][1..]);
         try testing.expectEqual(transfer_timeout_ms, fake.read_timeout_ms);
         try testing.expectEqual(app_endpoint.default_timeout_ms, conn.timeout_ms);
     }
     try testing.expectEqual(steps.len, fake.calls.items.len);
 }
 
-test "pane drop needs a pane, and passes the app's refusal on" {
+test "pane drop and download need a pane, and pass the app's refusal on" {
     const steps = [_]app_endpoint.FakeApp.Step{
         .{ .method = "pane.drop", .reply = .{ .failure = .{ .code = "exists", .message = "already there: a" } } },
     };
@@ -2379,10 +2390,14 @@ test "pane drop needs a pane, and passes the app's refusal on" {
     defer conn.deinit();
     const env: Env = .{ .allocator = testing.allocator, .io = testing.io, .app = &conn };
 
-    const missing = call(env, "davinci_pane", "{\"op\":\"drop\",\"files\":[\"/a\"]}");
-    defer testing.allocator.free(missing.json);
-    try testing.expect(missing.is_error);
-    try testing.expect(std.mem.indexOf(u8, missing.json, "needs a pane") != null);
+    for ([_][]const u8{ "drop", "download" }) |op| {
+        const arguments = try std.fmt.allocPrint(testing.allocator, "{{\"op\":\"{s}\",\"files\":[\"/a\"]}}", .{op});
+        defer testing.allocator.free(arguments);
+        const result = call(env, "davinci_pane", arguments);
+        defer testing.allocator.free(result.json);
+        try testing.expect(result.is_error);
+        try testing.expect(std.mem.indexOf(u8, result.json, "need a pane") != null);
+    }
     try testing.expectEqual(@as(usize, 0), fake.calls.items.len);
 
     const refused = call(env, "davinci_pane", "{\"op\":\"drop\",\"pane\":\"p\",\"files\":[\"/a\"]}");

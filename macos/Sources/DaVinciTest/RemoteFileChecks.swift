@@ -741,6 +741,67 @@ public enum RemoteFileChecks {
             huge?.totalBytes == .max && hugeSession?.progress.completedFiles == 2
                 && hugeSession?.progress.completedBytes == .max
         )
+        sizeLimitChecks(check)
+    }
+
+    private static func sizeLimitChecks(_ check: (String, Bool) -> Void) {
+        let root = temporaryDirectory("download-size")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        // The server lists one byte for each file, whatever it sends.
+        guard let plan = try? RemoteDownloadPlanner().plan(
+            entries: ["a", "b"].map {
+                RemoteDownloadEntry(relativePath: $0, byteSize: 1, isDirectory: false)
+            },
+            machine: RemoteSSHHost("dev")!,
+            remoteDirectory: "/srv",
+            into: root,
+            overwrite: true
+        ) else {
+            check("download size: the test plan was built", false)
+            return
+        }
+        func send(_ index: Int, _ bytes: Int) {
+            try? Data(count: bytes).write(to: plan.items[index].localStagingURL!)
+        }
+        func names() -> [String] {
+            ((try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []).sorted()
+        }
+        let launcher = FakeSFTPLauncher()
+        var result: Result<RemoteTransferPlan, RemoteTransferFailure>?
+        let session = RemoteFileTransferSession(plan: plan, launcher: launcher, maximumBytes: 5)
+        session.start { result = $0 }
+        send(0, 6)
+        check(
+            "download size: a client past the limit is stopped while it runs",
+            pumpUntil { launcher.processes[0].terminated }
+        )
+        launcher.processes[0].finish(15)
+        check(
+            "download size: that is its own failure, and nothing is left",
+            result == .failure(.tooLarge(itemIndex: 0)) && names().isEmpty
+        )
+
+        let second = FakeSFTPLauncher()
+        let total = RemoteFileTransferSession(plan: plan, launcher: second, maximumBytes: 5)
+        total.start { result = $0 }
+        send(0, 3)
+        second.processes[0].finish(0)
+        send(1, 3)
+        second.processes[1].finish(0)
+        check(
+            "download size: the limit is for all files, and the ones that fit stay",
+            result == .failure(.tooLarge(itemIndex: 1)) && names() == ["a"]
+        )
+
+        let third = FakeSFTPLauncher()
+        let exact = RemoteFileTransferSession(plan: plan, launcher: third, maximumBytes: 5)
+        exact.start { result = $0 }
+        send(0, 3)
+        third.processes[0].finish(0)
+        send(1, 2)
+        third.processes[1].finish(0)
+        check("download size: exactly the limit is fine", result == .success(plan))
     }
 
     private static func folderListChecks(_ check: (String, Bool) -> Void) {

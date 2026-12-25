@@ -204,10 +204,10 @@ enum AgentParityChecks {
                 && toolPropertyNames(tool: "davinci_pane", tools: tools).isSuperset(of: ["count", "ratio", "host", "machine", "command", "cwd"])
         )
         check(
-            "agent parity: the file drop target has an MCP path",
-            paneOps.contains("drop")
+            "agent parity: the file drop target has an MCP path, and so do downloads",
+            Set(["drop", "download"]).isSubset(of: paneOps)
                 && toolPropertyNames(tool: "davinci_pane", tools: tools)
-                    .isSuperset(of: ["pane", "files", "directory", "overwrite"])
+                    .isSuperset(of: ["pane", "files", "directory", "paths", "folder", "overwrite"])
         )
         let tabOps = enumValues(tool: "davinci_tab", property: "op", tools: tools)
         check(

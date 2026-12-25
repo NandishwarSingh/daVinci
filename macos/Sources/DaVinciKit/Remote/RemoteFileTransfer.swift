@@ -475,6 +475,7 @@ public enum RemoteTransferFailure: Error, Equatable, Sendable {
     case launchFailed(itemIndex: Int?)
     case commandFailed(itemIndex: Int?, status: Int32)
     case localWriteFailed(itemIndex: Int?)
+    case tooLarge(itemIndex: Int)
 }
 
 /// Runs one plan. Each file is its own SFTP run, so the caller can see progress
@@ -494,13 +495,21 @@ public final class RemoteFileTransferSession {
         ((Result<RemoteTransferPlan, RemoteTransferFailure>) -> Void)?
     private var fileIndex = 0
     private var cancelled = false
+    private let maximumBytes: Int64
+    private var receivedBytes: Int64 = 0
+    private var sizeWatch: Task<Void, Never>?
 
+    /// A download that puts more than `maximumBytes` on this Mac's disk ends
+    /// with `tooLarge`. The server states the sizes in the plan and can send
+    /// more, so the files themselves are measured.
     public init(
         plan: RemoteTransferPlan,
-        launcher: any RemoteSFTPLaunching = ProcessRemoteSFTPLauncher()
+        launcher: any RemoteSFTPLaunching = ProcessRemoteSFTPLauncher(),
+        maximumBytes: Int64 = .max
     ) {
         self.plan = plan
         self.launcher = launcher
+        self.maximumBytes = maximumBytes
         self.progress = RemoteTransferProgress(
             totalFiles: plan.totalFiles,
             totalBytes: plan.totalBytes,
@@ -524,6 +533,7 @@ public final class RemoteFileTransferSession {
                 finish(.failure(.localWriteFailed(itemIndex: nil)))
                 return
             }
+            watchSize()
             startNextFile()
         case .upload:
             guard !plan.directories.isEmpty else {
@@ -650,6 +660,12 @@ public final class RemoteFileTransferSession {
             finish(.failure(.cancelled))
             return
         }
+        let received = RemoteTransferPlan.sum(receivedBytes, stagedBytes)
+        guard received <= maximumBytes else {
+            cleanupCurrentFile()
+            finish(.failure(.tooLarge(itemIndex: fileIndex)))
+            return
+        }
         guard status == 0 else {
             cleanupCurrentFile()
             finish(.failure(.commandFailed(itemIndex: fileIndex, status: status)))
@@ -662,6 +678,7 @@ public final class RemoteFileTransferSession {
                 return
             }
         }
+        receivedBytes = received
         let item = plan.items[fileIndex]
         fileIndex += 1
         progress.completedFiles += 1
@@ -729,6 +746,28 @@ public final class RemoteFileTransferSession {
         }
     }
 
+    /// Bytes of the current download so far, or 0 for an upload.
+    private var stagedBytes: Int64 {
+        var info = stat()
+        guard let staging = currentItem?.localStagingURL, lstat(staging.path, &info) == 0 else { return 0 }
+        return info.st_size
+    }
+
+    /// Ends the client as soon as the files are too large. `fileFinished`
+    /// checks again, so a file that is done before a look isn't missed.
+    private func watchSize() {
+        guard maximumBytes < .max else { return }
+        sizeWatch = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(50))
+                guard let self else { return }
+                if RemoteTransferPlan.sum(receivedBytes, stagedBytes) > maximumBytes {
+                    process?.terminate()
+                }
+            }
+        }
+    }
+
     private var currentItem: RemoteTransferItem? {
         guard fileIndex < plan.items.count else { return nil }
         return plan.items[fileIndex]
@@ -759,6 +798,7 @@ public final class RemoteFileTransferSession {
         guard let completion else { return }
         self.completion = nil
         process = nil
+        sizeWatch?.cancel()
         completion(result)
     }
 }

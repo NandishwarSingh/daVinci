@@ -28,7 +28,7 @@ enum McpChecks {
             "pane.swap", "pane.move", "session.select", "session.rename", "tab.close",
             "window.new", "window.select", "window.close", "window.rename",
             "machine.list", "machine.add", "machine.remove", "machine.connect",
-            "machine.disconnect", "machine.open", "pane.drop",
+            "machine.disconnect", "machine.open", "pane.drop", "pane.download",
         ]
         check(
             "mcp: every pane, tab, window and machine endpoint method is registered",

@@ -2,7 +2,7 @@ import AppKit
 @testable import DaVinciKit
 import Foundation
 
-/// `pane.drop` over the app endpoint. The remote side is
+/// `pane.drop` and `pane.download` over the app endpoint. The remote side is
 /// the system's own `sftp-server` on a local folder, so the real client, batch
 /// files and listings run without SSH.
 @MainActor
@@ -50,6 +50,19 @@ enum FileCallChecks {
             "files: an upload stops at its entry limit",
             (try? upload(limit: 4)) == 3 && refused == .tooManyItems
         )
+        let listing = RemoteFolderListingParser.parse(
+            """
+            drwxr-xr-x    ? ann staff       96 Dec  4 17:06 .
+            -rw-r--r--    ? ann staff        1 Dec  4 17:06 \\360\\237.txt
+            -rw-r--r--    ? ann staff        1 Dec  4 17:06 \u{e9}
+            -rw-r--r--    ? ann staff        1 Dec  4 17:06 e\u{301}
+            """,
+            directory: "/srv"
+        )
+        check(
+            "files: a listing counts the names it leaves out",
+            listing.entries.map(\.name) == ["\u{e9}"] && listing.unreadable == 2
+        )
     }
 
     private static func endpointChecks(_ check: (String, Bool) -> Void) {
@@ -60,6 +73,7 @@ enum FileCallChecks {
         defer { fixture.stop() }
         localChecks(fixture, check)
         uploadChecks(fixture, check)
+        downloadChecks(fixture, check)
         sizeChecks(fixture, check)
         parameterChecks(fixture, check)
         endingChecks(fixture, check)
@@ -90,8 +104,9 @@ enum FileCallChecks {
         )
         check("files: a drop leaves the focus alone", fixture.window.firstResponder === responder)
         check(
-            "files: a local pane has no directory",
+            "files: a local pane has no directory and nothing to download",
             fixture.drop([file], ["directory": .string("/tmp")])?.errorCode == "invalid_params"
+                && fixture.download([file])?.errorCode == "invalid_params"
         )
     }
 
@@ -182,20 +197,110 @@ enum FileCallChecks {
         )
     }
 
-    private static func sizeChecks(_ fixture: FileCallFixture, _ check: (String, Bool) -> Void) {
-        let maximum = AgentFileAccess.maximumBytes
-        defer { AgentFileAccess.maximumBytes = maximum }
+    // MARK: - Downloads
+
+    private static func downloadChecks(_ fixture: FileCallFixture, _ check: (String, Bool) -> Void) {
+        let remote = fixture.remote.path
+        fixture.writeRemote("logs/día.txt", "log")
+        fixture.writeRemote("[x]*.txt", "glob")
+        fixture.writeRemote("logs/.hidden", "dot")
+        fixture.writeRemote("x1.txt", "other")
+        try? FileManager.default.createSymbolicLink(
+            atPath: remote + "/logs/link",
+            withDestinationPath: "/etc/hosts"
+        )
+        fixture.answer = false
         let launches = fixture.launches
-        AgentFileAccess.maximumBytes = 4
-        let sent = fixture.drop(
-            [fixture.write("size up.bin", "12345")],
-            ["directory": .string(fixture.remote.path)]
+        let denied = fixture.download([remote + "/x1.txt"])
+        check(
+            "files: a download asks first, with the machine and the folder",
+            denied?.errorReason == "needs_person" && fixture.launches == launches
+                && fixture.prompts.last?.contains("/x1.txt” from dev@stub:2222 into “") == true
+                && fixture.prompts.last?.hasSuffix("/downloads” on this Mac?") == true
+        )
+        fixture.answer = true
+        let got = fixture.download([remote + "/logs", remote + "/[x]*.txt"])
+        check(
+            "files: a download copies files and folders, and reads a name as a name",
+            got?.result?["files"]?.numberValue == 3
+                && fixture.readDownload("logs/día.txt") == "log"
+                && fixture.readDownload("logs/.hidden") == "dot"
+                && fixture.readDownload("[x]*.txt") == "glob"
+                && fixture.downloadedNames == ["[x]*.txt", "logs"]
         )
         check(
-            "files: a copy that is too large is refused before it starts",
-            sent?.errorCode == "limit_exceeded"
-                && fixture.launches == launches + 1 && fixture.readRemote("size up.bin") == nil
+            "files: a download says how many entries it left out",
+            got?.result?["skipped"]?.numberValue == 1
         )
+        fixture.writeRemote("proj/new.txt", "new")
+        fixture.makeDownload("proj/mine.txt", "mine")
+        check(
+            "files: a folder that is there is not merged into",
+            fixture.download([remote + "/proj"])?.errorCode == "exists"
+                && fixture.readDownload("proj/new.txt") == nil
+        )
+        fixture.removeDownload("proj")
+        fixture.writeRemote("[x]*.txt", "changed")
+        let again = fixture.download([remote + "/[x]*.txt"])
+        let kept = fixture.readDownload("[x]*.txt")
+        let replaced = fixture.download([remote + "/[x]*.txt"], ["overwrite": .bool(true)])
+        check(
+            "files: a download keeps a file that is there unless overwrite is set",
+            again?.errorCode == "exists" && kept == "glob"
+                && replaced?.result?["files"]?.numberValue == 1
+                && fixture.readDownload("[x]*.txt") == "changed"
+        )
+        try? FileManager.default.createSymbolicLink(
+            atPath: remote + "/link",
+            withDestinationPath: "/etc/hosts"
+        )
+        check(
+            "files: a remote link, a missing file and two folders in one call are refused",
+            fixture.download([remote + "/link"])?.errorCode == "invalid_params"
+                && fixture.download([remote + "/none"])?.errorCode == "not_found"
+                && fixture.download([remote + "/x1.txt", "/etc/hosts"])?.errorCode == "invalid_params"
+                && fixture.downloadedNames == ["[x]*.txt", "logs"]
+        )
+    }
+
+    private static func sizeChecks(_ fixture: FileCallFixture, _ check: (String, Bool) -> Void) {
+        let (maximum, reserved) = (AgentFileAccess.maximumBytes, AgentFileAccess.reservedBytes)
+        defer { (AgentFileAccess.maximumBytes, AgentFileAccess.reservedBytes) = (maximum, reserved) }
+        let names = fixture.downloadedNames
+        fixture.writeRemote("size.bin", "12345")
+        let path = [fixture.remote.path + "/size.bin"]
+        let launches = fixture.launches
+
+        AgentFileAccess.maximumBytes = 4
+        let listed = fixture.download(path)
+        let sent = fixture.drop([fixture.write("size up.bin", "12345")])
+        check(
+            "files: a copy that is too large is refused before it starts",
+            listed?.errorCode == "limit_exceeded" && sent?.errorCode == "limit_exceeded"
+                && fixture.launches == launches + 2 && fixture.readRemote("size up.bin") == nil
+        )
+        AgentFileAccess.maximumBytes = 5
+        fixture.onLaunch = { if !$0.capturesOutput { fixture.writeRemote("size.bin", "123456") } }
+        let grown = fixture.download(path)
+        fixture.onLaunch = nil
+        check(
+            "files: a machine that sends more than it listed is stopped at the limit",
+            grown?.errorCode == "limit_exceeded"
+                && grown?.errorMessage?.hasSuffix("0 of 1 files were copied.") == true
+                && fixture.downloadedNames == names
+        )
+        AgentFileAccess.maximumBytes = maximum
+        AgentFileAccess.reservedBytes = .max
+        let full = fixture.download(path)
+        check("files: a download leaves room on the disk", full?.errorCode == "limit_exceeded")
+        AgentFileAccess.reservedBytes = 0
+        AgentFileAccess.maximumBytes = 6
+        check(
+            "files: a copy of exactly the limit is fine",
+            fixture.download(path)?.result?["files"]?.numberValue == 1
+                && fixture.readDownload("size.bin") == "123456"
+        )
+        fixture.removeDownload("size.bin")
     }
 
     // MARK: - Parameters
@@ -208,15 +313,21 @@ enum FileCallChecks {
             nil, .string(file), .array([]), .array(many), .array([.number(1)]),
             .array([.string("")]), .array([.string("relative")]), .array([.string("/a\0b")]),
         ]
+        let folder = JSONValue.string(fixture.downloads.path)
         let refused = lists.allSatisfy { list in
             fixture.call("pane.drop", ["files": list])?.errorCode == "invalid_params"
+                && fixture.call("pane.download", ["paths": list, "folder": folder])?.errorCode
+                    == "invalid_params"
         }
         check("files: a bad list of paths is refused", refused)
         check(
-            "files: a bad directory, overwrite or pane is refused",
-            fixture.drop([file], ["directory": .string("~")])?.errorCode == "invalid_params"
+            "files: a bad folder, directory, overwrite, path or pane is refused",
+            fixture.download(["/etc/hosts"], ["folder": .string("here")])?.errorCode == "invalid_params"
+                && fixture.drop([file], ["directory": .string("~")])?.errorCode == "invalid_params"
                 && fixture.drop([file], ["directory": .string("/a/../b")])?.errorCode == "invalid_params"
                 && fixture.drop([file], ["overwrite": .string("yes")])?.errorCode == "invalid_params"
+                && fixture.download(["/"])?.errorCode == "invalid_params"
+                && fixture.download(["/a/.."])?.errorCode == "invalid_params"
                 && fixture.drop([file], ["pane": .string("bad")])?.errorCode == "invalid_params"
                 && fixture.drop([file], ["pane": .string(String(repeating: "a", count: 32))])?.errorCode
                     == "not_found"
@@ -320,13 +431,14 @@ private final class StuckSFTPProcess: RemoteSFTPProcess {
     }
 }
 
-/// A window on the test daemon, an agent connected to the endpoint, and two
-/// folders: this Mac's files and the machine's files.
+/// A window on the test daemon, an agent connected to the endpoint, and three
+/// folders: this Mac's files, the machine's files and the downloads.
 @MainActor
 private final class FileCallFixture: RemoteSFTPLaunching {
     let window: NSWindow
     let local: URL
     let remote: URL
+    let downloads: URL
     var host: MachineHost?
     var answer = false
     var stuck: StuckSFTPProcess?
@@ -354,7 +466,8 @@ private final class FileCallFixture: RemoteSFTPLaunching {
             .appendingPathComponent("davinci-files-\(UUID().uuidString)", isDirectory: true)
         local = root.appendingPathComponent("local side", isDirectory: true)
         remote = root.appendingPathComponent("remote side", isDirectory: true)
-        for folder in [local, remote] {
+        downloads = root.appendingPathComponent("downloads", isDirectory: true)
+        for folder in [local, remote, downloads] {
             try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         }
         socket = AgentTestSocket.fresh("files")
@@ -432,6 +545,14 @@ private final class FileCallFixture: RemoteSFTPLaunching {
         return call("pane.drop", params.merging(extra) { $1 })
     }
 
+    func download(_ paths: [String], _ extra: [String: JSONValue] = [:]) -> AgentTestResponse? {
+        let params: [String: JSONValue] = [
+            "paths": .array(paths.map { .string($0) }),
+            "folder": .string(downloads.path),
+        ]
+        return call("pane.download", params.merging(extra) { $1 })
+    }
+
     // MARK: - What happened
 
     var pastes: [Data] { daemon.recorder.orderedPayloads(type: 35) }
@@ -442,8 +563,14 @@ private final class FileCallFixture: RemoteSFTPLaunching {
 
     func write(_ name: String, _ text: String) -> String { Self.write(name, text, in: local) }
     func writeRemote(_ name: String, _ text: String) { _ = Self.write(name, text, in: remote) }
+    func makeDownload(_ name: String, _ text: String) { _ = Self.write(name, text, in: downloads) }
+    func removeDownload(_ name: String) {
+        try? FileManager.default.removeItem(at: downloads.appendingPathComponent(name))
+    }
     func readRemote(_ name: String) -> String? { Self.read(name, in: remote) }
+    func readDownload(_ name: String) -> String? { Self.read(name, in: downloads) }
     var remoteNames: [String] { Self.names(in: remote) }
+    var downloadedNames: [String] { Self.names(in: downloads) }
 
     private static func write(_ name: String, _ text: String, in folder: URL) -> String {
         let url = folder.appendingPathComponent(name)

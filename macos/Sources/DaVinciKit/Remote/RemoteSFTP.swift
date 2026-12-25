@@ -110,10 +110,14 @@ public struct RemoteDirectoryEntry: Equatable, Sendable {
 public struct RemoteFolderListing: Equatable, Sendable {
     public let directory: String
     public let entries: [RemoteDirectoryEntry]
+    /// Lines with a name that can't be used or that is the same as another
+    /// one here, so a caller can say so.
+    public let unreadable: Int
 
-    public init(directory: String, entries: [RemoteDirectoryEntry]) {
+    public init(directory: String, entries: [RemoteDirectoryEntry], unreadable: Int = 0) {
         self.directory = directory
         self.entries = entries
+        self.unreadable = unreadable
     }
 
     public var directories: [RemoteDirectoryEntry] {
@@ -136,6 +140,7 @@ public enum RemoteFolderListingParser {
     ) -> RemoteFolderListing {
         var entries: [RemoteDirectoryEntry] = []
         var seen: Set<String> = []
+        var unreadable = 0
         let limit = max(0, maximumEntries)
 
         // Only `\n` ends a line: a name can hold other line separators.
@@ -144,11 +149,21 @@ public enum RemoteFolderListingParser {
             let line = String(rawLine)
             guard !line.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
             guard !line.hasPrefix("sftp>") else { continue }
-            guard let entry = parseLine(line) else { continue }
-            guard seen.insert(entry.name).inserted else { continue }
+            guard let entry = parseLine(line) else {
+                if !line.hasSuffix(" .") && !line.hasSuffix(" ..") { unreadable += 1 }
+                continue
+            }
+            guard seen.insert(entry.name).inserted else {
+                unreadable += 1
+                continue
+            }
             entries.append(entry)
         }
-        return RemoteFolderListing(directory: directory, entries: entries)
+        return RemoteFolderListing(
+            directory: directory,
+            entries: entries,
+            unreadable: unreadable
+        )
     }
 
     /// The mode, link count, owner and group, then the size, month, day and
@@ -484,6 +499,8 @@ public final class RemoteFolderWalker {
     private var seen: Set<String> = []
     private var completion:
         ((Result<[RemoteDownloadEntry], RemoteFolderListFailure>) -> Void)?
+    /// Links, special files, unusable names and folders that are too deep.
+    public private(set) var skipped = 0
     private var cancelled = false
     private var machine: RemoteSSHHost?
 
@@ -519,6 +536,7 @@ public final class RemoteFolderWalker {
         pending = [(normalized, "", 0)]
         entries = []
         seen = []
+        skipped = 0
         cancelled = false
         startNext()
     }
@@ -545,6 +563,7 @@ public final class RemoteFolderWalker {
         }
         let next = pending.removeFirst()
         guard next.depth < maximumDepth else {
+            skipped += 1
             startNext()
             return
         }
@@ -569,6 +588,7 @@ public final class RemoteFolderWalker {
         _ listing: RemoteFolderListing,
         parent: (remote: String, relative: String, depth: Int)
     ) -> Bool {
+        skipped += listing.unreadable
         for entry in listing.entries {
             let relative = Self.join(parent.relative, entry.name)
             switch entry.kind {
@@ -602,7 +622,7 @@ public final class RemoteFolderWalker {
                     )
                 )
             case .symlink, .other:
-                continue
+                skipped += 1
             }
         }
         return true

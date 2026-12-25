@@ -72,7 +72,8 @@ and asks before starting a session.
   in the same batch, so an interrupted transfer never leaves a partial file
   under its final name. Without `overwrite` the server's own rename refuses a
   name that is there (`rename -l`), also one that came after the listing.
-  Nothing opens automatically.
+  Nothing opens automatically. `maximumBytes` limits a download by what arrives
+  on this Mac's disk, because a server can send more than it listed.
 - `ProcessRemoteSFTPLauncher` always gives `sftp` a UTF-8 locale. Without one,
   as in an app started from the Finder, it prints accented names as escapes and
   the parser drops them.
