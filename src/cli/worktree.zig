@@ -639,12 +639,18 @@ fn mainWorktree(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u
 /// is set. The branch is never deleted.
 pub fn worktreeRemove(allocator: std.mem.Allocator, path: []const u8, force: bool) !void {
     const io = try agents.io();
-    if (!pathExists(io, path)) {
-        agents.setError("not_found", "the worktree path does not exist");
-        return error.NotFound;
-    }
+    // Git removes it from the main worktree, where a relative path names another
+    // place, so the check and the removal both use the real path.
+    const target = std.Io.Dir.cwd().realPathFileAlloc(io, path, allocator) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            agents.setError("not_found", "the worktree path does not exist");
+            return error.NotFound;
+        },
+    };
+    defer allocator.free(target);
 
-    const status = try git(allocator, io, &.{ "-C", path, "status", "--porcelain" });
+    const status = try git(allocator, io, &.{ "-C", target, "status", "--porcelain" });
     defer {
         allocator.free(status.stdout);
         allocator.free(status.stderr);
@@ -659,13 +665,13 @@ pub fn worktreeRemove(allocator: std.mem.Allocator, path: []const u8, force: boo
         return error.DirtyWorktree;
     }
 
-    const main = try mainWorktree(allocator, io, path);
+    const main = try mainWorktree(allocator, io, target);
     defer allocator.free(main);
     var args: std.ArrayList([]const u8) = .empty;
     defer args.deinit(allocator);
     try args.appendSlice(allocator, &.{ "-C", main, "worktree", "remove" });
     if (force) try args.append(allocator, "--force");
-    try args.append(allocator, path);
+    try args.append(allocator, target);
 
     const result = try git(allocator, io, args.items);
     defer {
@@ -1841,8 +1847,11 @@ fn runRemove(allocator: std.mem.Allocator, argv: []const []const u8, options: ag
     const io = agents.io() catch return agents.reportCurrentError(options.err);
     var path = allocator.dupe(u8, wanted) catch return agents.exit_error;
     defer allocator.free(path);
-    if (std.Io.Dir.cwd().statFile(io, wanted, .{})) |_| {} else |_| {
-        // A branch name is resolved through the worktree list.
+    const checkout = std.fs.path.join(allocator, &.{ wanted, ".git" }) catch return agents.exit_error;
+    defer allocator.free(checkout);
+    if (!pathExists(io, checkout)) {
+        // A branch name is resolved through the worktree list. A folder with
+        // the same name that isn't a checkout doesn't hide it.
         const worktrees = worktreeList(allocator, repo) catch return agents.reportCurrentError(options.err);
         defer freeWorktrees(allocator, worktrees);
         var matched: ?[]const u8 = null;
@@ -2066,6 +2075,72 @@ test "worktree add, list and dirty remove refusal in a temp repo" {
 
     // The branch was never deleted.
     try testing.expect(try gitOk(testing.allocator, testing.io, &.{ "-C", repo, "show-ref", "--verify", "--quiet", "refs/heads/feat/demo" }));
+}
+
+test "worktree remove takes a relative path from the current directory, not the main worktree" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmpDirPath(testing.allocator, &tmp);
+    defer testing.allocator.free(base);
+    const repo = try std.fs.path.join(testing.allocator, &.{ base, "repo" });
+    defer testing.allocator.free(repo);
+    const wanted = try std.fs.path.join(testing.allocator, &.{ base, "wt" });
+    defer testing.allocator.free(wanted);
+    const cwd = try currentDir(testing.allocator, testing.io);
+    defer testing.allocator.free(cwd);
+    const relative = try std.fs.path.relative(testing.allocator, cwd, null, cwd, wanted);
+    defer testing.allocator.free(relative);
+    try testing.expect(!std.fs.path.isAbsolute(relative));
+    // The same relative path, read from the main worktree, is another worktree.
+    const other = try std.fs.path.resolve(testing.allocator, &.{ repo, relative });
+    defer testing.allocator.free(other);
+
+    try std.Io.Dir.cwd().createDirPath(testing.io, repo);
+    try runTestGit(testing.allocator, &.{ "git", "init", "-q", repo });
+    try runTestGit(testing.allocator, &.{ "git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "--allow-empty", "-q", "-m", "init" });
+    try runTestGit(testing.allocator, &.{ "git", "-C", repo, "worktree", "add", "-q", "-b", "wanted", wanted });
+    try runTestGit(testing.allocator, &.{ "git", "-C", repo, "worktree", "add", "-q", "-b", "other", other });
+    const notes = try std.fs.path.join(testing.allocator, &.{ other, "notes.txt" });
+    defer testing.allocator.free(notes);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = notes, .data = "x" });
+
+    agents.configure(testing.io, null);
+    try worktreeRemove(testing.allocator, relative, true);
+    try testing.expect(!pathExists(testing.io, wanted));
+    try testing.expect(pathExists(testing.io, notes));
+
+    try testing.expectError(error.NotFound, worktreeRemove(testing.allocator, relative, true));
+    try testing.expectEqualStrings("not_found", agents.lastErrorCode());
+}
+
+test "worktree remove finds a branch that shares its name with a folder" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmpDirPath(testing.allocator, &tmp);
+    defer testing.allocator.free(base);
+    const repo = try std.fs.path.join(testing.allocator, &.{ base, "repo" });
+    defer testing.allocator.free(repo);
+    const path = try std.fs.path.join(testing.allocator, &.{ base, "wt" });
+    defer testing.allocator.free(path);
+    try std.Io.Dir.cwd().createDirPath(testing.io, repo);
+    try runTestGit(testing.allocator, &.{ "git", "init", "-q", repo });
+    try runTestGit(testing.allocator, &.{ "git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "--allow-empty", "-q", "-m", "init" });
+    // Tests run in the repository root, which has a `docs` folder.
+    try testing.expect(pathExists(testing.io, "docs"));
+    try runTestGit(testing.allocator, &.{ "git", "-C", repo, "worktree", "add", "-q", "-b", "docs", path });
+
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var err: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer err.deinit();
+    const code = run(testing.allocator, &.{ "worktree", "remove", "docs", "--repo", repo }, .{
+        .io = testing.io,
+        .out = &out.writer,
+        .err = &err.writer,
+    });
+    try testing.expectEqualStrings("", err.written());
+    try testing.expectEqual(agents.exit_ok, code);
+    try testing.expect(!pathExists(testing.io, path));
 }
 
 test "worktree add refuses an existing branch or path and passes on git's error" {
