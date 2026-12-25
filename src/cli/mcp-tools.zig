@@ -1567,13 +1567,13 @@ fn toolTab(state: *Call) ![]u8 {
             window_id: []const u8,
             index: ?u32 = null,
             title: ?[]const u8 = null,
-            new_pane: ?NewPane = null,
+            pane: ?NewPane = null,
         };
         const params = try std.json.Stringify.valueAlloc(a, Params{
             .window_id = window_id,
             .index = state.intArg("index"),
             .title = state.stringArg("title"),
-            .new_pane = if (cwd != null) .{ .cwd = cwd } else null,
+            .pane = if (cwd != null) .{ .cwd = cwd } else null,
         }, .{ .emit_null_optional_fields = false });
         const json = try state.daemonCall(&client, .@"tab.create", params);
         defer state.env.allocator.free(json);
@@ -2253,6 +2253,40 @@ test "call rejects unknown tools and bad arguments" {
     const bad = call(.{ .allocator = testing.allocator, .io = testing.io }, "davinci_state", "[]");
     defer testing.allocator.free(bad.json);
     try testing.expect(bad.is_error);
+}
+
+test "davinci_tab new sends the directory, title and position to the daemon" {
+    const FakeDaemon = @import("test-server.zig");
+    const window_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const created = "{\"tab_id\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"pane_id\":\"11111111111111111111111111111111\",\"revision\":2}";
+    const Case = struct { arguments: []const u8, params: []const u8 };
+    for ([_]Case{
+        .{
+            .arguments = "{\"op\":\"new\",\"window_id\":\"" ++ window_id ++ "\",\"index\":1,\"title\":\"api\",\"cwd\":\"/src\"}",
+            .params = "{\"window_id\":\"" ++ window_id ++ "\",\"index\":1,\"title\":\"api\",\"pane\":{\"cwd\":\"/src\"}}",
+        },
+        .{
+            .arguments = "{\"op\":\"new\",\"window_id\":\"" ++ window_id ++ "\"}",
+            .params = "{\"window_id\":\"" ++ window_id ++ "\"}",
+        },
+    }) |case| {
+        var script: FakeDaemon.Script = .{ .steps = &.{
+            .{ .method = .@"tab.create", .reply = .{ .result = created } },
+        } };
+        defer script.deinit(testing.allocator);
+        var fake = FakeDaemon.Fake.init(testing.allocator, &script);
+        defer fake.deinit();
+
+        const result = call(.{
+            .allocator = testing.allocator,
+            .io = testing.io,
+            .connector = fake.connector(),
+        }, "davinci_tab", case.arguments);
+        defer testing.allocator.free(result.json);
+        try testing.expect(!result.is_error);
+        try testing.expectEqual(@as(usize, 1), script.params.items.len);
+        try testing.expectEqualStrings(case.params, script.params.items[0]);
+    }
 }
 
 test "tab, window and machine tools route to the app endpoint" {

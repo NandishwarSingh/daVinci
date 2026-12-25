@@ -20,10 +20,14 @@ pub const Script = struct {
     steps: []const Step,
     index: usize = 0,
     calls: std.ArrayList(protocol.control.Method) = .empty,
+    /// The parameters of each call as JSON, in the same order as `calls`.
+    params: std.ArrayList([]u8) = .empty,
     attach_exit: u8 = 0,
 
     pub fn deinit(self: *Script, allocator: std.mem.Allocator) void {
         self.calls.deinit(allocator);
+        for (self.params.items) |json| allocator.free(json);
+        self.params.deinit(allocator);
     }
 };
 
@@ -126,6 +130,10 @@ pub const Fake = struct {
                     .rejected => |code| try self.queueError(request.request_id, @tagName(code), "rejected"),
                     .call => |call| {
                         try self.script.calls.append(self.allocator, call.method);
+                        const params: std.json.Value = .{ .object = call.params };
+                        const recorded = try std.json.Stringify.valueAlloc(self.allocator, params, .{});
+                        errdefer self.allocator.free(recorded);
+                        try self.script.params.append(self.allocator, recorded);
                         if (self.script.index >= self.script.steps.len) {
                             try self.queueError(request.request_id, "internal", "no scripted reply");
                             return;
