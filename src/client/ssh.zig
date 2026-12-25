@@ -24,7 +24,6 @@ pub const max_host_bytes = 255;
 pub const max_jump_bytes = 1024;
 pub const max_diagnostic_line = 4096;
 const diagnostic_drain_budget = 64 * 1024;
-const terminate_wait_ms = 200;
 
 /// What the UI should do with one line of SSH's stderr.
 pub const DiagnosticKind = enum {
@@ -64,6 +63,9 @@ pub const Options = struct {
     /// Command the remote shell runs. P17.2 replaces the path after install.
     remote_command: []const []const u8 = &.{ "davincid", "bridge" },
     diagnostics: ?DiagnosticSink = null,
+    /// Test seam. How long `close` waits for ssh to exit before killing it.
+    /// Anything ssh would still have written to stderr by then is lost.
+    terminate_wait_ms: u64 = 200,
 };
 
 pub const ValidateError = error{
@@ -395,7 +397,7 @@ fn terminateChild(self: *Session) void {
     _ = c.kill(self.pid, .TERM);
     var status: c_int = 0;
     var waited: u64 = 0;
-    while (waited < terminate_wait_ms) : (waited += 5) {
+    while (waited < self.options.terminate_wait_ms) : (waited += 5) {
         if (c.waitpid(self.pid, &status, wno_hang) != 0) {
             self.reaped = true;
             return;
