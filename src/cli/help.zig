@@ -67,6 +67,7 @@ pub const agents_text =
     \\  worktree list [--json]
     \\  worktree remove <path|branch> [--force]
     \\                                          git worktrees, each opened in a pane
+    \\                                          a relative --path is from the current directory
     \\  setup claude|codex|opencode [--apply] [--force]
     \\                                          add daVinci's MCP server and skill to a harness
     \\  machine list|add <host>|remove <host>|connect <host>|disconnect <host>

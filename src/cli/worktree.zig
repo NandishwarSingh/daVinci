@@ -296,6 +296,15 @@ fn defaultPath(allocator: std.mem.Allocator, repo: []const u8, branch: []const u
     return std.fmt.allocPrint(allocator, "{s}/{s}-worktrees/{s}", .{ parent, name, slug });
 }
 
+/// `given` as an absolute path. A relative one starts at the current directory,
+/// where the person typed it; git would start at the repository root.
+fn absolutePath(allocator: std.mem.Allocator, io: std.Io, given: []const u8) ![]u8 {
+    if (std.fs.path.isAbsolute(given)) return allocator.dupe(u8, given);
+    const cwd = try currentDir(allocator, io);
+    defer allocator.free(cwd);
+    return std.fs.path.resolve(allocator, &.{ cwd, given });
+}
+
 fn pathExists(io: std.Io, path: []const u8) bool {
     _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
     return true;
@@ -508,12 +517,18 @@ pub fn worktreeAdd(allocator: std.mem.Allocator, options: WorktreeOptions) !Work
             return error.InvalidBase;
         }
     }
+    if (options.path) |given| {
+        if (given.len == 0) {
+            agents.setError("invalid_params", "the worktree path is empty");
+            return error.InvalidPath;
+        }
+    }
 
     const repo = try repoRoot(allocator, io, options.repo, options.of);
     defer allocator.free(repo);
 
     const path = if (options.path) |given|
-        try allocator.dupe(u8, given)
+        try absolutePath(allocator, io, given)
     else
         try defaultPath(allocator, repo, options.branch);
     errdefer allocator.free(path);
@@ -1679,13 +1694,15 @@ pub fn run(allocator: std.mem.Allocator, argv: []const []const u8, options: agen
     return agents.exit_usage;
 }
 
+const OpenMode = enum { split, tab, window };
+
 fn runAdd(allocator: std.mem.Allocator, argv: []const []const u8, options: agents.Options) u8 {
     var branch: ?[]const u8 = null;
     var base: ?[]const u8 = null;
     var path: ?[]const u8 = null;
     var repo: ?[]const u8 = null;
     var of: ?[]const u8 = null;
-    var open: ?[]const u8 = null;
+    var open: ?OpenMode = null;
     var agent: ?[]const u8 = null;
     var task: ?[]const u8 = null;
     var json = options.json;
@@ -1713,7 +1730,8 @@ fn runAdd(allocator: std.mem.Allocator, argv: []const []const u8, options: agent
         } else if (std.mem.eql(u8, token, "--open")) {
             index += 1;
             if (index >= argv.len) return usage(options.err, "--open needs split, tab or window");
-            open = argv[index];
+            open = std.meta.stringToEnum(OpenMode, argv[index]) orelse
+                return usage(options.err, "--open must be split, tab or window");
         } else if (std.mem.eql(u8, token, "--agent")) {
             index += 1;
             if (index >= argv.len) return usage(options.err, "--agent needs a name");
@@ -1750,17 +1768,11 @@ fn runAdd(allocator: std.mem.Allocator, argv: []const []const u8, options: agent
             .agent = agent,
             .task = task,
         };
-        if (open) |mode| {
-            if (std.mem.eql(u8, mode, "tab")) {
-                spawn_options.tab = true;
-            } else if (std.mem.eql(u8, mode, "window")) {
-                spawn_options.window = true;
-            } else if (std.mem.eql(u8, mode, "split")) {
-                spawn_options.direction = "right";
-            } else {
-                return usage(options.err, "--open must be split, tab or window");
-            }
-        }
+        if (open) |mode| switch (mode) {
+            .split => spawn_options.direction = "right",
+            .tab => spawn_options.tab = true,
+            .window => spawn_options.window = true,
+        };
         var opened = if (agent != null)
             agents.spawn(allocator, spawn_options) catch return agents.reportCurrentError(options.err)
         else
@@ -2092,6 +2104,112 @@ test "worktree add refuses an existing branch or path and passes on git's error"
 
     try testing.expectError(error.GitFailed, worktreeAdd(testing.allocator, .{ .branch = "b3", .base = "no-such-rev", .path = other, .repo = repo }));
     try testing.expect(std.mem.indexOf(u8, agents.lastErrorMessage(), "no-such-rev") != null);
+}
+
+fn initTestRepo(allocator: std.mem.Allocator, base: []const u8) ![]u8 {
+    const repo = try std.fs.path.join(allocator, &.{ base, "repo" });
+    errdefer allocator.free(repo);
+    try std.Io.Dir.cwd().createDirPath(testing.io, repo);
+    try runTestGit(allocator, &.{ "git", "init", "-q", repo });
+    try runTestGit(allocator, &.{ "git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "--allow-empty", "-q", "-m", "init" });
+    return repo;
+}
+
+fn absolutePathOnce(allocator: std.mem.Allocator, given: []const u8) !void {
+    allocator.free(try absolutePath(allocator, testing.io, given));
+}
+
+test "absolutePath keeps an absolute path byte for byte and frees everything on failure" {
+    const path = try absolutePath(testing.allocator, testing.io, "/tmp//a/../wt/");
+    defer testing.allocator.free(path);
+    try testing.expectEqualStrings("/tmp//a/../wt/", path);
+    agents.configure(testing.io, null);
+    try testing.checkAllAllocationFailures(testing.allocator, absolutePathOnce, .{"../sibling"});
+    try testing.checkAllAllocationFailures(testing.allocator, absolutePathOnce, .{"/tmp/wt"});
+}
+
+test "worktree add takes a relative path from the current directory, not the repository" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmpDirPath(testing.allocator, &tmp);
+    defer testing.allocator.free(base);
+    const repo = try initTestRepo(testing.allocator, base);
+    defer testing.allocator.free(repo);
+
+    const cwd = try currentDir(testing.allocator, testing.io);
+    defer testing.allocator.free(cwd);
+    const expected = try std.fs.path.join(testing.allocator, &.{ base, "wt" });
+    defer testing.allocator.free(expected);
+    const relative = try std.fs.path.relative(testing.allocator, cwd, null, cwd, expected);
+    defer testing.allocator.free(relative);
+    try testing.expect(!std.fs.path.isAbsolute(relative));
+
+    agents.configure(testing.io, null);
+    var added = try worktreeAdd(testing.allocator, .{ .branch = "feat/relative", .path = relative, .repo = repo });
+    defer added.deinit(testing.allocator);
+    try testing.expectEqualStrings(expected, added.path);
+
+    const top = try topLevel(testing.allocator, testing.io, expected);
+    defer testing.allocator.free(top);
+    try testing.expectEqualStrings(expected, top);
+
+    const head = try git(testing.allocator, testing.io, &.{ "-C", repo, "rev-parse", "HEAD" });
+    defer {
+        testing.allocator.free(head.stdout);
+        testing.allocator.free(head.stderr);
+    }
+    const stored = try git(testing.allocator, testing.io, &.{ "-C", repo, "config", "--local", "--get", "branch.feat/relative.davinci-base" });
+    defer {
+        testing.allocator.free(stored.stdout);
+        testing.allocator.free(stored.stderr);
+    }
+    try testing.expect(stored.success);
+    try testing.expectEqualStrings(head.stdout, stored.stdout);
+}
+
+test "worktree add refuses an empty path and creates nothing" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmpDirPath(testing.allocator, &tmp);
+    defer testing.allocator.free(base);
+    const repo = try initTestRepo(testing.allocator, base);
+    defer testing.allocator.free(repo);
+
+    agents.configure(testing.io, null);
+    try testing.expectError(error.InvalidPath, worktreeAdd(testing.allocator, .{ .branch = "b1", .path = "", .repo = repo }));
+    try testing.expectEqualStrings("invalid_params", agents.lastErrorCode());
+
+    try testing.expect(!try gitOk(testing.allocator, testing.io, &.{ "-C", repo, "show-ref", "--verify", "--quiet", "refs/heads/b1" }));
+    const list = try worktreeList(testing.allocator, repo);
+    defer freeWorktrees(testing.allocator, list);
+    try testing.expectEqual(@as(usize, 1), list.len);
+}
+
+test "worktree add rejects a bad --open value before creating anything" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmpDirPath(testing.allocator, &tmp);
+    defer testing.allocator.free(base);
+    const repo = try initTestRepo(testing.allocator, base);
+    defer testing.allocator.free(repo);
+
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var err: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer err.deinit();
+    const code = run(testing.allocator, &.{ "worktree", "add", "b1", "--open", "sideways", "--repo", repo }, .{
+        .io = testing.io,
+        .out = &out.writer,
+        .err = &err.writer,
+    });
+    try testing.expectEqual(agents.exit_usage, code);
+    try testing.expectEqualStrings("davinci: --open must be split, tab or window\n", err.written());
+    try testing.expectEqualStrings("", out.written());
+
+    try testing.expect(!try gitOk(testing.allocator, testing.io, &.{ "-C", repo, "show-ref", "--verify", "--quiet", "refs/heads/b1" }));
+    const worktrees = try std.fs.path.join(testing.allocator, &.{ base, "repo-worktrees" });
+    defer testing.allocator.free(worktrees);
+    try testing.expect(!pathExists(testing.io, worktrees));
 }
 
 test "formatLineComment sanitizes control chars and rejects invalid inputs" {
